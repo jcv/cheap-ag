@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { consentGate, describe, writeConsent, type Consent } from "./consent.js";
 import { detectProvider, LOGIN_COMMAND, providerLabel, redact } from "./credentials.js";
 import { modelName, routeModels } from "./routing.js";
@@ -45,8 +45,11 @@ export function allow(args: string[]): number {
   else out(`  models: ${routeModels(gate.route).map(modelName).join(", ")}`);
   // .cheapag/ state is local: keep it out of `git status` without touching the repo's tracked .gitignore
   if (spawnSync("git", ["check-ignore", "-q", ".cheapag"], { cwd: root, stdio: "pipe" }).status !== 0) {
-    mkdirSync(join(root, ".git", "info"), { recursive: true });
-    appendFileSync(join(root, ".git", "info", "exclude"), ".cheapag/\n");
+    // git's own answer: in a worktree .git is a file, and the exclude file is the repository's shared one
+    const path = spawnSync("git", ["rev-parse", "--git-path", "info/exclude"], { cwd: root, encoding: "utf8" }).stdout.trim();
+    const exclude = isAbsolute(path) ? path : join(root, path);
+    mkdirSync(dirname(exclude), { recursive: true });
+    appendFileSync(exclude, ".cheapag/\n");
     out("✓ .cheapag/ added to .git/info/exclude (local, never committed)");
   }
   return 0;

@@ -195,3 +195,18 @@ test("cheapag allow adds .cheapag/ to .git/info/exclude once, not again on a sec
   allowRepo(repo.dir, env);
   expect(readFileSync(exclude, "utf8").split("\n").filter((l) => l === ".cheapag/")).toHaveLength(1);
 });
+
+test("cheapag allow in a git worktree (where .git is a file) excludes .cheapag/ in the repository's shared exclude file", () => {
+  const repo = tempRepo();
+  onTestFinished(repo.cleanup);
+  const exclude = join(repo.dir, ".git", "info", "exclude");
+  writeFileSync(exclude, ""); // undo the harness's ignore rule
+  const tree = join(repo.dir, ".claude", "worktrees", "feature");
+  repo.git("worktree", "add", "-q", "-b", "feature", tree);
+  const { env } = hermeticHome({ "opencode-go": "k" });
+  const out = allowRepo(tree, env);
+  expect(out).toContain(".cheapag/ added to .git/info/exclude");
+  expect(out).not.toContain("ENOTDIR");
+  expect(readFileSync(exclude, "utf8").split("\n")).toContain(".cheapag/");
+  expect(execFileSync("git", ["check-ignore", "-q", ".cheapag"], { cwd: tree }).toString()).toBe("");
+});
