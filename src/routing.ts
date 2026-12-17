@@ -175,6 +175,8 @@ export type WorkerRoute = {
   maxTurns: number;
   source: RouteSource;
   judge?: JudgeFailure;
+  /** What the judge's call used, when it ran: its spend also counts toward the job's usage and the ledger. */
+  judgeUsage?: { inputTokens: number; outputTokens: number; reasoningTokens: number; cacheRead: number; costUsd: number };
 };
 
 /** The tier's config over the job's turn budget, then the caller's model and effort over both. */

@@ -213,7 +213,10 @@ test.each([
   expect(fake.recorded.judgeSessions).toHaveLength(1);
   expect(fake.recorded.judgePrompts[0]).toMatchObject({ agent: "cheapag-judge", format: { type: "json_schema" } });
   expect(fake.recorded.prompts[0].variant).toBeUndefined();
-  expect(record(text).route).toEqual({ tier, maxTurns, reproByTurns: maxTurns === 75 ? 90 : 30, source: "judge", model: "opencode-go/deepseek-v4.1-flash" });
+  expect(record(text).route).toEqual({
+    tier, maxTurns, reproByTurns: maxTurns === 75 ? 90 : 30, source: "judge", model: "opencode-go/deepseek-v4.1-flash",
+    judgeUsage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheRead: 0, costUsd: 0 },
+  });
   // sandboxed: no tool but StructuredOutput, in an empty folder of its own, and its session removed after the verdict
   const judge = fake.recorded.judgeSessions[0];
   expect(judge.permission).toEqual([{ permission: "*", pattern: "*", action: "deny" }, { permission: "StructuredOutput", pattern: "*", action: "allow" }]);

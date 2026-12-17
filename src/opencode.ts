@@ -56,6 +56,8 @@ export const JUDGE_AGENT = "cheapag-judge";
 const JUDGE_PROMPT = `---
 description: Cheap Agent task-tier judge. Classifies one delegated task.
 mode: primary
+permission:
+  "*": deny
 ---
 Classify the delegated coding task as light, standard, or hard. Use light for a small mechanical change, standard for an ordinary localized change, and hard for broad, subtle, or architecturally difficult work. Do not use tools or explain. Return exactly {"tier":"light"|"standard"|"hard"}.
 `;
@@ -171,6 +173,10 @@ export function opencodeEnvironment(
   return {
     [OPENCODE_CONFIG_DIR]: configDir,
     [OPENCODE_DISABLE_PROJECT_CONFIG]: "1",
+    // OpenCode reads the user's global ~/.claude/CLAUDE.md and ~/.claude/skills as instructions: private to the user's
+    // own Claude Code, they must never reach the worker's provider
+    OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "1",
+    OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
     [XDG_CONFIG_HOME]: opencodeConfigHome(configDir),
     [CHEAPAG_USER_CONFIG_HOME]: env[XDG_CONFIG_HOME] || join(home, ".config"),
   };

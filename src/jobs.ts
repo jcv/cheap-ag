@@ -304,6 +304,10 @@ async function planWorker(g: GroupRun, stepDifficulty: Difficulty | undefined): 
     budget: { maxTurns: config.limits.max_turns * scale, reproByTurns: config.limits.repro_by_turns * scale },
   });
   if (judged?.failure) resolved.judge = judged.failure;
+  if (judged?.usage) {
+    const { inputTokens, outputTokens, reasoningTokens, cacheRead, costUsd } = judged.usage;
+    resolved.judgeUsage = { inputTokens, outputTokens, reasoningTokens, cacheRead, costUsd };
+  }
   const allowed = pickModel(route, resolved.model);
   if (resolved.model !== undefined && !allowed) {
     throw new Error(`tiers.${tier}.model ${resolved.model} is not allowed here; allowed: ${routeModels(route).map((m) => m.id).join(", ")}; run /cheapag:allow to add it`);
