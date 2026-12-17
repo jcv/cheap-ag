@@ -5,14 +5,12 @@ import { afterAll, beforeAll, expect, test } from "vitest";
 import { judgeTaskTier } from "../src/jobs.js";
 import { opencodeBinary, opencodeEnvironment, writeConfigDir } from "../src/opencode.js";
 import { killProcessGroup } from "../src/platform.js";
-import { openSession } from "../src/worker.js";
 import { startFakeLlm } from "./fake-llm.js";
-import { hermeticHome, slow, tempRepo } from "./harness.js";
+import { hermeticHome, slow } from "./harness.js";
 
 /**
- * What the real bundled OpenCode sends a model for the task-tier judge and a worker (offline, fake model). The user's
- * global Claude Code files (~/.claude/CLAUDE.md, ~/.claude/skills) are private: OpenCode reads them as instructions
- * unless told not to, and they must never reach a provider.
+ * What the real bundled OpenCode sends a model for the task-tier judge (offline, fake model). Workers are covered by
+ * claude-code-files.test.ts; the judge is checked here too, as it runs its own agent and output format.
  */
 
 const FLASH = "deepseek/deepseek-v4.1-flash";
@@ -66,18 +64,4 @@ test("the judge sends only StructuredOutput and a small system prompt, with none
   expect(system).not.toContain(PRIVATE);
   expect(system).not.toContain(SKILL);
   expect(system.length).toBeLessThan(4_000);
-}, slow(60_000));
-
-test("a worker session gets none of the user's global Claude Code files either", async () => {
-  const repo = tempRepo();
-  try {
-    llm.script({ text: "Done." });
-    const session = await openSession({ opencode, directory: repo.dir, model: { providerID: "openrouter", id: FLASH }, onEvent: () => {} });
-    await session.run("do step 1");
-    const system = systemText(lastRequest());
-    expect(system).not.toContain(PRIVATE);
-    expect(system).not.toContain(SKILL);
-  } finally {
-    repo.cleanup();
-  }
 }, slow(60_000));
