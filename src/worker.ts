@@ -1,4 +1,4 @@
-import { createOpencodeClient, type Event } from "@opencode-ai/sdk/v2";
+import { createOpencodeClient, type Event, type OutputFormat } from "@opencode-ai/sdk/v2";
 import { runningOpencode, type Opencode } from "./opencode.js";
 import { NO_SUMMARY } from "./report.js";
 import { canAlwaysAllow, commandPrefix, isHardDenied, rejectionMessage, type Rule } from "./permissions.js";
@@ -44,6 +44,11 @@ export async function openSession(opts: {
   model: WorkerModel;
   /** The generated OpenCode agent to run (src/opencode.ts); the implementation worker by default. */
   agent?: string;
+  /** Send the agent on every prompt (needed for non-worker agents; worker prompts keep the legacy default). */
+  passAgent?: boolean;
+  /** Abort a run once an assistant message reaches this output-token budget. */
+  maxTokens?: number;
+  outputFormat?: OutputFormat;
   /** The session's permission ruleset (see src/permissions.ts); OpenCode enforces it, last matching rule winning. */
   permission?: Rule[];
   /** Called with every event of this session, in order (for the job log and progress); `turns` is the round count. */
@@ -107,6 +112,8 @@ export async function openSession(opts: {
       const prompted = await client.session.promptAsync({
         // OpenCode ignores the agent given at session.create, so every bench before 1.3.3 ran OpenCode's built-in build agent; passing ours on each prompt made the worker slower on bug fixes (ticket 63), so prompts carry no agent
         sessionID, directory, parts: [{ type: "text", text: prompt }],
+        ...(opts.passAgent && { agent: opts.agent ?? WORKER_AGENT }),
+        ...(opts.outputFormat && { format: opts.outputFormat }),
         ...(model && { model: { providerID: model.providerID, modelID: model.id } }),
         ...(variant && { variant }),
       });
@@ -148,6 +155,7 @@ export async function openSession(opts: {
             inputTokens: tokens.input, outputTokens: tokens.output, reasoningTokens: tokens.reasoning,
             cacheRead: tokens.cache.read, cacheWrite: tokens.cache.write, costUsd: cost,
           });
+          if (opts.maxTokens !== undefined && tokens.output >= opts.maxTokens) stop();
         } else if (event.type === "permission.asked") {
           const props = event.properties;
           const what = props.patterns.join(" ") || props.permission;

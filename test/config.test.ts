@@ -31,6 +31,25 @@ test("models.variants: a map of full model names to efforts loads; a non-string 
     .toThrow('models.variants must map provider/model names to an effort, e.g. {"opencode-go/deepseek-v4.1-flash": "high"}');
 });
 
+test("tiers and judgeEnabled stay optional, merge across user and repo config, and validate their values", () => {
+  expect(loadConfig(setup({}).dir)).toMatchObject({ judgeEnabled: true });
+  expect(loadConfig(setup({}).dir).tiers).toBeUndefined();
+  const merged = setup(
+    { tiers: { light: { effort: "high", reproByTurns: 8, maxTurns: 31 } }, judgeEnabled: false },
+    { tiers: { light: { model: "opencode-go/qwen3.7-plus", maxTurns: 12 }, hard: { effort: "max" } } },
+  );
+  expect(loadConfig(merged.dir)).toMatchObject({
+    judgeEnabled: false,
+    tiers: {
+      light: { model: "opencode-go/qwen3.7-plus", effort: "high", reproByTurns: 8, maxTurns: 12 },
+      hard: { effort: "max" },
+    },
+  });
+  expect(() => loadConfig(setup({ judgeEnabled: "no" }).dir)).toThrow("judgeEnabled must be true or false");
+  expect(() => loadConfig(setup({ tiers: { light: { effort: "extreme" } } }).dir)).toThrow("tiers.light.effort must be one of low, medium, high, max");
+  expect(() => loadConfig(setup({ tiers: { standard: { maxTurns: 0 } } }).dir)).toThrow("tiers.standard.maxTurns must be a positive whole number");
+});
+
 test("on_blocked_command: ask is the default; deny stays; anything else is named", () => {
   expect(loadConfig(setup({}).dir).on_blocked_command).toBe("ask");
   expect(loadConfig(setup({ on_blocked_command: "deny" }).dir).on_blocked_command).toBe("deny");

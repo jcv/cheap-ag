@@ -12,7 +12,7 @@ import { ensureOpencode, stopOpencode } from "./opencode.js";
 import { PLAN_FORMAT } from "./plan.js";
 import { failBlock } from "./report.js";
 import { MAX_WORDS, research } from "./research.js";
-import { DIFFICULTIES, type Route } from "./routing.js";
+import { DIFFICULTIES, EFFORT_LEVELS, TASK_TIERS, type Route } from "./routing.js";
 import { REVIEW_RULE, SCOUT_RULE, TAKE_OVER_RULE, VERIFY_RULE } from "./rules.js";
 import { callRoot, projectRoot } from "./workspace.js";
 
@@ -178,6 +178,8 @@ export async function serve(host: "claude" | "codex" = "claude") {
         brief: z.string().max(6000).optional().describe("A research result to start from: its id (e.g. r5k2q) or its text. The worker gets it instead of re-exploring"),
         source: z.string().max(8000).optional().describe("The user's request or the issue text, verbatim, or the repo-relative path of a file holding it. The worker checks the task against it and reports where they disagree"),
         difficulty: z.enum(DIFFICULTIES).optional().describe("Time an engineer new to the code needs: easy < 15 min, medium < 1 h, hard > 1 h. Picks the worker model; a plan step's difficulty: wins"),
+        tier: z.enum(TASK_TIERS).optional().describe("Optional difficulty hint for the cheap worker; any tier, model or effort hint skips the pre-flight judge"),
+        effort: z.enum(EFFORT_LEVELS).optional().describe("Optional worker reasoning effort override"),
         model: z.string().optional().describe("A worker model to use instead of the default, e.g. after PROVIDER: an id the repo's consent allows, like qwen3.7-plus or opencode-go/qwen3.7-plus"),
         wait: z.boolean().optional().describe('Default true: return when every group settles or one is BLOCKED. false: return RUNNING at once; then jobs(action="wait")'),
         root: ROOT,

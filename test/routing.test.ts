@@ -6,7 +6,7 @@ import { allowRepo, callText, homeEnv, startServer, tempRepo, type Logins } from
 import { loadConfig } from "../src/config.js";
 import { PROVIDERS } from "../src/credentials.js";
 import { parsePlan } from "../src/plan.js";
-import { clock, effectiveModels, fullRoute, modelName, PRESETS, presetOf, routeModels, tierModel, type Difficulty, type ModelsConfig } from "../src/routing.js";
+import { clock, DEFAULT_TIERS, effectiveModels, fullRoute, modelName, PRESETS, presetOf, resolveWorkerRoute, routeModels, tierModel, type Difficulty, type ModelsConfig } from "../src/routing.js";
 import { instructions } from "../src/server.js";
 
 /** Model routing through the MCP seam: provider limits, fallbacks, the allowlist, escalation skip, spend and billing. */
@@ -185,6 +185,58 @@ test("delegate model: runs the job on that allowed model (bare or full id); an u
   expect(fake.recorded.sessions).toHaveLength(1);
 });
 
+test("delegate tier/model/effort overrides skip the judge and reach the worker and route summary", async () => {
+  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
+  const { tools } = await server.client.listTools();
+  const schema = tools.find((t) => t.name === "delegate")!.inputSchema.properties!;
+  expect(schema.tier).toMatchObject({ type: "string", enum: ["light", "standard", "hard"] });
+  expect(schema.effort).toMatchObject({ type: "string", enum: ["low", "medium", "high", "max"] });
+  expect(schema.model).toMatchObject({ type: "string" });
+
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1", tier: "hard", model: "qwen3.7-plus", effort: "max" });
+  expect(text).toContain("summary: [route: opencode-go/qwen3.7-plus@max (hard, override)] wrote hello\n");
+  expect(fake.recorded.judgeSessions).toEqual([]);
+  expect(fake.recorded.sessions[0].model).toEqual({ providerID: "opencode-go", id: "qwen3.7-plus" });
+  expect(fake.recorded.prompts[0].variant).toBe("max");
+  expect(record(text).route).toEqual({ tier: "hard", model: "opencode-go/qwen3.7-plus", effort: "max", reproByTurns: 90, maxTurns: 75, source: "override" });
+});
+
+test.each([
+  { tier: "light", effort: "low" },
+  { tier: "standard", effort: "medium" },
+  { tier: "hard", effort: "high" },
+] as const)("a $tier judge verdict selects its route and effort", async ({ tier, effort }) => {
+  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
+  fake.scriptFor(">>> CHEAPAG TASK TIER", { text: `{"tier":"${tier}"}` });
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
+  expect(text).toContain(`summary: [route: opencode-go/deepseek-v4.1-flash@${effort} (${tier}, judge)] wrote hello\n`);
+  expect(fake.recorded.judgeSessions).toHaveLength(1);
+  expect(fake.recorded.judgePrompts[0]).toMatchObject({ agent: "cheapag-judge", variant: "low", format: { type: "json_schema" } });
+  expect(fake.recorded.prompts[0].variant).toBe(effort);
+  expect(record(text).route).toMatchObject({ tier, effort, source: "judge" });
+});
+
+test.each([
+  { name: "malformed JSON", actions: [{ text: "not JSON" }] as Action[] },
+  { name: "judge error", actions: [{ error: { name: "APIError", message: "judge unavailable" } }] as Action[] },
+  { name: "timeout", actions: [{ wait: 3_000 }] as Action[] },
+])("a judge $name fails open to the standard default route", async ({ actions }) => {
+  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
+  fake.scriptFor(">>> CHEAPAG TASK TIER", ...actions);
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
+  expect(text).toContain("summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, default)] wrote hello\n");
+  expect(record(text).route).toMatchObject({ tier: "standard", source: "default", maxTurns: 25, reproByTurns: 30 });
+  expect(fake.recorded.prompts).toHaveLength(1);
+});
+
+test("judgeEnabled false skips the judge and uses the standard default route", async () => {
+  const { repo, fake, server } = await scenario({ scripts: [[EDIT, FINISH]] });
+  writeFileSync(join(repo.dir, "cheapag.json"), JSON.stringify({ judgeEnabled: false }));
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
+  expect(text).toContain("(standard, default)");
+  expect(fake.recorded.judgeSessions).toEqual([]);
+});
+
 test("a 401 error ends FAIL after one prompt: no fork, no fallback", async () => {
   const { delegate, fake } = await scenario({
     scripts: [[{ error: { name: "APIError", message: "invalid api key", statusCode: 401 } }]],
@@ -226,6 +278,22 @@ test("config models: the job runs on the configured implement model; a malformed
 
   writeFileSync(join(repo.dir, "cheapag.json"), JSON.stringify({ models: { fallback: "opencode-go/kimi-k3" } }));
   expect(await delegate()).toMatch(/^FAIL reason: .*cheapag\.json: models\.fallback must be a list of provider\/model names$/);
+});
+
+test("resolveWorkerRoute merges tier config over defaults, then applies caller model and effort overrides", () => {
+  expect(resolveWorkerRoute({ tier: "light", source: "judge" })).toEqual({ tier: "light", ...DEFAULT_TIERS.light, source: "judge" });
+  expect(resolveWorkerRoute({
+    tier: "standard",
+    source: "judge",
+    configTiers: { standard: { model: "opencode-go/qwen3.7-plus", effort: "high", maxTurns: 41 } },
+  })).toEqual({
+    tier: "standard", model: "opencode-go/qwen3.7-plus", effort: "high", maxTurns: 41,
+    reproByTurns: DEFAULT_TIERS.standard.reproByTurns, source: "judge",
+  });
+  expect(resolveWorkerRoute({
+    tier: "hard", source: "override", model: "opencode-go/kimi-k3", effort: "max",
+    configTiers: { hard: { model: "opencode-go/glm-5.3", effort: "low", reproByTurns: 7, maxTurns: 42 } },
+  })).toEqual({ tier: "hard", model: "opencode-go/kimi-k3", effort: "max", reproByTurns: 7, maxTurns: 42, source: "override" });
 });
 
 // ---- ticket 26: difficulty routing ----

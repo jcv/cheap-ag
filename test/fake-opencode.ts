@@ -39,7 +39,7 @@ export type Action =
   /** Asks several questions in one question-tool call. */
   | { questions: { question: string; options: string[] }[] }
   /** Requests a permission, then pauses until Cheap Agent replies. */
-  | { permission: string; patterns?: string[]; command?: string; description?: string }
+  | { permission: string; patterns?: readonly string[]; command?: string; description?: string }
   /**
    * A retry status, after which the run hangs until aborted, as the real one does while it waits out retry-after.
    * With `reason`, a Go/free-tier limit (`action` set, as OpenCode 1.19 builds it); without, a plain rate limit such as
@@ -109,7 +109,9 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
   const recorded = {
     requests: [] as { method: string; path: string; directory?: string; body?: any }[],
     sessions: [] as { id: string; directory: string; agent?: string; model?: SessionModel; permission?: unknown }[],
-    prompts: [] as { sessionID: string; agent?: string; model?: Model; parts: unknown[] }[],
+    judgeSessions: [] as { id: string; directory: string; agent?: string; model?: SessionModel; permission?: unknown }[],
+    prompts: [] as { sessionID: string; agent?: string; model?: Model; variant?: string; format?: unknown; parts: unknown[] }[],
+    judgePrompts: [] as { sessionID: string; agent?: string; model?: Model; variant?: string; format?: unknown; parts: unknown[] }[],
     questionReplies: [] as { requestID: string; answers?: string[][]; rejected: boolean }[],
     permissionReplies: [] as { requestID: string; reply: string; message?: string }[],
     aborts: [] as string[],
@@ -295,7 +297,8 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
     if (route === "POST /session") {
       const session: Session = { id: id("ses"), directory, agent: body?.agent, model: body?.model, permission: body?.permission, status: { type: "idle" } };
       sessions.set(session.id, session);
-      recorded.sessions.push({ id: session.id, directory, agent: session.agent, model: session.model, permission: session.permission });
+      const entry = { id: session.id, directory, agent: session.agent, model: session.model, permission: session.permission };
+      (session.agent === "cheapag-judge" ? recorded.judgeSessions : recorded.sessions).push(entry);
       return json(res, { id: session.id, slug: session.id, projectID: "fake", directory, title: "fake session", version, time: { created: Date.now(), updated: Date.now() } });
     }
 
@@ -316,7 +319,8 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
     if ((m = route.match(/^POST \/session\/([^/]+)\/prompt_async$/))) {
       const session = sessions.get(m[1]);
       if (!session) return notFound(res, `session ${m[1]} not found`);
-      recorded.prompts.push({ sessionID: session.id, agent: body?.agent, model: body?.model, parts: body?.parts ?? [] });
+      const prompt = { sessionID: session.id, agent: body?.agent, model: body?.model, variant: body?.variant, format: body?.format, parts: body?.parts ?? [] };
+      (session.agent === "cheapag-judge" ? recorded.judgePrompts : recorded.prompts).push(prompt);
       const previous = runs.get(session.id);
       if (previous) stop(previous); // one run per session: a new prompt supersedes a hanging one
       // a continued prompt may switch model (fallback/escalation); it applies to this run only
@@ -327,7 +331,8 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
       setStatus(session, { type: "busy" });
       const text = (body?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("\n");
       const k = keyed.findIndex((s) => text.includes(s.match));
-      void execute(run, k >= 0 ? keyed.splice(k, 1)[0].actions : (scripts.shift() ?? []));
+      const actions = k >= 0 ? keyed.splice(k, 1)[0].actions : session.agent === "cheapag-judge" ? [{ text: '{"tier":"standard"}' }] : (scripts.shift() ?? []);
+      void execute(run, actions);
       return;
     }
 

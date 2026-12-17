@@ -68,7 +68,7 @@ test("verify passes first time: OK, tests=pass, landed, no fix", async () => {
 test("verify passes after a self-fix in the same session: OK fix=1, landed", async () => {
   const { repo, fake, text, record, prompts } = await scenario([WRONG("set hello to 1"), RIGHT("corrected hello to 2")]);
   expect(text.split("\n")[0]).toMatch(/^OK j[0-9a-z]{4} step=1 files=1 \+1\/-1 tests=pass turns=4 cost=\$0\.002 fix=1$/);
-  expect(text).toContain("\nsummary: corrected hello to 2\n");
+  expect(text).toContain("] corrected hello to 2\n");
   expect(readFileSync(join(repo.dir, "src/hello.ts"), "utf8")).toBe("export const hello = 2;\n");
   // the fix went to the same session, on the same model, with the error tail
   expect(fake.recorded.sessions).toHaveLength(1);
@@ -82,7 +82,7 @@ test("still failing after 2 self-fixes and the escalation: FAIL with error, trie
   const { repo, text, job, record, prompts } = await scenario([WRONG("first try"), WRONG("second try"), WRONG("third try"), WRONG("stronger try")]);
   expect(text).toBe([
     `FAIL ${job} step=1 files=1 +1/-1 tests=fail turns=8 cost=$0.004 fix=2 esc=1 model=opencode-go/deepseek-v4-pro`,
-    "summary: stronger try",
+    "summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, judge)] stronger try",
     "changed:",
     "  M src/hello.ts +1 -1",
     "review: src/hello.ts:1-1",

@@ -132,7 +132,7 @@ test("a single step runs in a worktree and lands OK, uncommitted, with the resul
   const job = jobOf(text);
   expect(text).toBe([
     `OK ${job} step=1 files=2 +3/-0 tests=none turns=3 cost=$0.002`,
-    "summary: added hello constant and README note",
+    "summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, judge)] added hello constant and README note",
     "changed:",
     "  M README.md +2",
     "  A src/hello.ts +1",
@@ -208,7 +208,7 @@ test("without finish, the fenced cheapag-result block is used", async () => {
     { text: "Done.\n```cheapag-result\nsummary: wrote hello\nrisks:\n- untested\nreview: src/hello.ts:1-1\nmissing:\ndisagree: the step says reversed MRO, the source walks it forwards\n```" },
   ]);
   const text = await delegate("1");
-  expect(text).toContain("\nsummary: wrote hello\n");
+  expect(text).toContain("] wrote hello\n");
   // the server puts a disagreement first, so the risk cap never cuts it (ticket 28)
   expect(text).toContain("\nrisks:\n  - spec vs source: the step says reversed MRO, the source walks it forwards\n  - untested\nreview: src/hello.ts:1-1\n");
 });
@@ -217,7 +217,7 @@ test("with neither finish nor a result block, a placeholder summary and risk are
   const { delegate } = await scenario([{ edit: "src/hello.ts", content: "x\n" }, { tool: "write" }]);
   const text = await delegate("1");
   expect(text).toMatch(/^OK /);
-  expect(text).toContain("\nsummary: (worker gave no summary)\n");
+  expect(text).toContain("] (worker gave no summary)\n");
   expect(text).toContain("\nrisks:\n  - worker did not report; review diff\n");
 });
 

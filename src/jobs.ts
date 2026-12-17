@@ -4,15 +4,15 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { gzipSync } from "node:zlib";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { redact, type Provider } from "./credentials.js";
-import { holdOpencode, type Opencode } from "./opencode.js";
+import { holdOpencode, JUDGE_AGENT, type Opencode } from "./opencode.js";
 import { needsOf, overlap, parsePlan, PLAN_FORMAT, selectGroups, type Group, type Plan, type PlanStep } from "./plan.js";
 import { failBlock, permissionOptions, renderBatch, renderJob, type BatchRecord, type JobRecord, type PermissionBlock } from "./report.js";
 import { addAllowCommand, loadConfig, type Config } from "./config.js";
 import { projectScripts, workerRuleset } from "./permissions.js";
 import { consentGate } from "./consent.js";
-import { chain, DIFFICULTIES, escalationSkip, modelName, recordSpend, routeModels, runRouted, tierModel, usedBalance, type Difficulty, type Route } from "./routing.js";
+import { chain, DIFFICULTIES, escalationSkip, modelName, recordSpend, resolveWorkerRoute, routeModels, runRouted, TASK_TIERS, tierModel, usedBalance, type Difficulty, type EffortLevel, type Route, type TaskTier, type TierConfig, type WorkerModel, type WorkerRoute } from "./routing.js";
 import { checkAllows, envFailure, errorTail, runVerify, sameFailure, verifyCommands, type VerifyRun } from "./verify.js";
-import { finishReport, openSession, releaseDirectory, type FinishReport, type PermissionAnswer, type PermissionAsk, type Question, type RunResult, type Session } from "./worker.js";
+import { finishReport, openSession, releaseDirectory, runSession, type FinishReport, type PermissionAnswer, type PermissionAsk, type Question, type RunResult, type Session } from "./worker.js";
 import {
   callRoot, conflictPaths, createWorktree, git, hasCommits, jobWorktree, land, leftoverMarkers, operationInProgress, projectRoot, reapply, removeWorktree, withLock, worktreeDiff,
   type Changed, type Worktree,
@@ -45,7 +45,7 @@ const FIX_WORDS = /\b(bug|fix(?:es|ed|ing)?|fail(?:s|ed|ing|ure)?|error|crash(?:
  * `brief`: a research scout brief (ticket 23.4), resolved to its text, handed to every worker of the delegation.
  * `source`: the user's request or the issue, verbatim (ticket 28), so the worker can check the step against it.
  */
-export type DelegateInput = { plan: string; steps: string; note?: string; wait?: boolean; brief?: string; source?: string; difficulty?: Difficulty; model?: string };
+export type DelegateInput = { plan: string; steps: string; note?: string; wait?: boolean; brief?: string; source?: string; difficulty?: Difficulty; tier?: TaskTier; effort?: EffortLevel; model?: string };
 /** What the tool takes: a plan file and steps, or (one step, no plan file) an inline task with optional files and done-when. */
 export type DelegateRequest = Partial<DelegateInput> & { task?: string; files?: string; done_when?: string; root?: string };
 
@@ -99,6 +99,47 @@ function inlinePlan(root: string, req: DelegateRequest): { plan: string } | { fa
 /** What a tool call that may start workers gets from the server. */
 export type WorkerContext = { provider: Provider; opencode: (route: Route) => Promise<Opencode>; progress: Progress };
 
+const JUDGE_MS = 2_500;
+const JUDGE_MAX_TOKENS = 40;
+const JUDGE_FORMAT = {
+  type: "json_schema" as const,
+  schema: {
+    type: "object",
+    properties: { tier: { type: "string", enum: TASK_TIERS } },
+    required: ["tier"],
+    additionalProperties: false,
+  },
+};
+
+/** A bounded best-effort verdict; undefined sends the job through the standard default route. */
+export async function judgeTaskTier(
+  input: { files?: string | string[]; task: string; doneWhen?: string },
+  client: { opencode: Opencode; directory: string; model: WorkerModel },
+): Promise<TaskTier | undefined> {
+  const files = (Array.isArray(input.files) ? input.files : input.files?.split(",") ?? []).map((file) => file.trim()).filter(Boolean).slice(0, 10);
+  const task = input.task.slice(0, 600);
+  const doneWhen = input.doneWhen?.slice(0, 300);
+  const prompt = `>>> CHEAPAG TASK TIER\nClassify this coding task. Return exactly {"tier":"light"|"standard"|"hard"} and nothing else.\n${JSON.stringify({ files, task, ...(doneWhen !== undefined && { doneWhen }) })}`;
+  try {
+    const result = await runSession({
+      opencode: client.opencode,
+      directory: client.directory,
+      model: { ...client.model, variant: "low" },
+      agent: JUDGE_AGENT,
+      passAgent: true,
+      maxTokens: JUDGE_MAX_TOKENS,
+      outputFormat: JUDGE_FORMAT,
+      signal: AbortSignal.timeout(JUDGE_MS),
+      prompt,
+      onEvent: () => {},
+    });
+    if (result.error || result.interrupted) return undefined;
+    return result.text.match(/\{\s*"tier"\s*:\s*"(light|standard|hard)"\s*\}/)?.[1] as TaskTier | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function delegate(req: DelegateRequest, ctx: WorkerContext): Promise<string> {
   const root = callRoot(req.root);
   // first: an unapproved repo gets CONSENT before any job, worktree, OpenCode boot or provider call
@@ -112,8 +153,8 @@ export async function delegate(req: DelegateRequest, ctx: WorkerContext): Promis
   if (req.task !== undefined) {
     const made = inlinePlan(root, req);
     if ("fail" in made) return failBlock(made.fail);
-    input = { plan: made.plan, steps: "1", note: req.note, wait: req.wait, brief: brief.text, source, difficulty: req.difficulty, model: req.model };
-  } else if (req.plan && req.steps) input = { plan: req.plan, steps: req.steps, note: req.note, wait: req.wait, brief: brief.text, source, difficulty: req.difficulty, model: req.model };
+    input = { plan: made.plan, steps: "1", note: req.note, wait: req.wait, brief: brief.text, source, difficulty: req.difficulty, tier: req.tier, effort: req.effort, model: req.model };
+  } else if (req.plan && req.steps) input = { plan: req.plan, steps: req.steps, note: req.note, wait: req.wait, brief: brief.text, source, difficulty: req.difficulty, tier: req.tier, effort: req.effort, model: req.model };
   else return failBlock("give task (what to change, files, how to check), or plan and steps");
   // only the caller's path: an inline task's own plan lives under .cheapag/plans/
   if (req.task === undefined && input.plan.split(/[\\/]/).filter((p) => p && p !== ".")[0] === ".cheapag") return failBlock(`plan ${input.plan} is under .cheapag/, Cheap Agent's state folder, which workers cannot see; save plans under .plan/`);
@@ -178,6 +219,39 @@ type GroupRun = Shared & {
   fix?: { cmd: string; error: string[] };
 };
 
+const DIFFICULTY_TIER: Record<Difficulty, TaskTier> = { easy: "light", medium: "standard", hard: "hard" };
+const TIER_SCALE: Record<TaskTier, number> = { light: 1, standard: 1, hard: 3 };
+
+async function workerRouteFor(g: GroupRun, difficulty: Difficulty | undefined): Promise<WorkerRoute> {
+  const { input, config } = g;
+  const hinted = input.tier !== undefined || input.model !== undefined || input.effort !== undefined;
+  const tier = input.tier ?? (difficulty && DIFFICULTY_TIER[difficulty]) ?? "standard";
+  let source: WorkerRoute["source"] = hinted || difficulty ? "override" : "default";
+  let judged: TaskTier | undefined;
+  if (!hinted && !difficulty && config.judgeEnabled !== false) {
+    judged = await judgeTaskTier({
+      files: g.group.steps.flatMap((s) => s.fields.files?.split(",") ?? []),
+      task: g.group.steps.map((s) => `${s.title}\n${s.fields.do ?? ""}`).join("\n"),
+      doneWhen: g.group.steps.map((s) => s.fields["done-when"] ?? "").join("\n"),
+    }, { opencode: g.opencode, directory: g.root, model: g.route.implement });
+    if (judged) source = "judge";
+  }
+  const configTiers = Object.fromEntries(TASK_TIERS.map((name) => {
+    const scale = difficulty === "medium" && name === "standard" ? 2 : TIER_SCALE[name];
+    return [name, {
+      maxTurns: config.limits.max_turns * scale,
+      reproByTurns: config.limits.repro_by_turns * scale,
+      ...config.tiers?.[name],
+    }];
+  })) as Partial<Record<TaskTier, TierConfig>>;
+  return resolveWorkerRoute({ tier: judged ?? tier, model: input.model, effort: input.effort, configTiers, source });
+}
+
+function routedWorkerModel(route: Route, resolved: WorkerRoute, difficulty: Difficulty | undefined) {
+  const base = difficulty ? tierModel(route, difficulty) : resolved.tier === "hard" ? tierModel(route, "hard") : route.implement;
+  return { ...(pickModel(route, resolved.model) ?? base), variant: resolved.effort };
+}
+
 /**
  * Runs one group as one job, start to landing (spec: Job lifecycle). `outcome` is the first block a caller sees (BLOCKED,
  * or final); `done` resolves to the final block; `record()` is the job record as it stands; `settles()` resolves at the
@@ -192,16 +266,18 @@ function runGroup(g: GroupRun) {
   const stepIds = g.group.label;
   // a step's own difficulty: wins over the call's; in a range the hardest step decides (ticket 26)
   const difficulty = [...DIFFICULTIES].reverse().find((d) => steps.some((s) => s.fields.difficulty === d)) ?? input.difficulty;
-  const model = pickModel(route, input.model) ?? tierModel(route, difficulty);
+  let workerRoute: WorkerRoute | undefined;
+  let model = pickModel(route, input.model) ?? tierModel(route, difficulty);
   // against the implement model, so a tier model shows as model= in the headline
   const requested = modelName(route.implement);
   const startedAt = new Date();
-  write("request.json", { ...input, steps: stepIds, batch: g.batch, model: modelName(model), difficulty, startedAt });
+  const writeRequest = () => write("request.json", { ...input, steps: stepIds, batch: g.batch, model: modelName(model), difficulty, ...(workerRoute && { route: { ...workerRoute, model: modelName(model) } }), startedAt });
+  writeRequest();
   const elapsed = () => Math.round((Date.now() - startedAt.getTime()) / 1000);
 
   const escalation = route.escalation;
   // the job's model, then its allowed fallbacks: a provider limit moves the session on to the next one
-  const models = chain(model, route.fallbacks.filter((m) => modelName(m) !== modelName(model)));
+  let models = chain(model, route.fallbacks.filter((m) => modelName(m) !== modelName(model)));
   let billing: JobRecord["billing"];
   let cleanupError: string | undefined;
   /**
@@ -295,7 +371,7 @@ function runGroup(g: GroupRun) {
   const dirty = () => git(worktree!.path, ["status", "--porcelain"]).split("\n").map((l) => l.slice(3).trim()).filter(Boolean);
   const reproDue = () => {
     if (edited || !isFix || !cmds.length || !worktree || !session) return;
-    const by = limits.repro_by_turns * scale;
+    const by = workerRoute?.reproByTurns ?? limits.repro_by_turns * scale;
     if (session.totals().turns < by) return;
     edited = dirty().some((f) => !carried.has(f));
     if (!edited) stop({ cap: "turns", reason: `nothing edited by turn ${by}; the worker was still exploring` });
@@ -358,6 +434,7 @@ function runGroup(g: GroupRun) {
         fallbacks: models.used,
       },
       difficulty,
+      ...(workerRoute && { route: { ...workerRoute, model: modelName(model) } }),
       billing,
       // tree: what the worktree's diff is measured against, so `land apply` can land it later
       baseline: { head: worktree?.head ?? null, stash: worktree?.stash ?? null, tree: worktree?.base ?? null },
@@ -478,7 +555,13 @@ function runGroup(g: GroupRun) {
       notStarted = await Promise.race([g.start, halted.then(() => undefined)]);
       if (notStarted) throw new Error(notStarted);
       if (stopped as Stop | undefined) throw new Error("stopped before it started"); // cancelled while queued; the stop's reason is recorded
-      startClock(); // queued time is not working time
+      workerRoute = await workerRouteFor(g, difficulty);
+      if (stopped as Stop | undefined) throw new Error("stopped before it started");
+      model = routedWorkerModel(route, workerRoute, difficulty);
+      models = chain(model, route.fallbacks.filter((m) => modelName(m) !== modelName(model)));
+      turnCap = workerRoute.maxTurns;
+      writeRequest();
+      startClock(); // queueing and judging are not working time
       worktree = createWorktree(root, job, config.link_dirs);
       carried = new Set(dirty());
       session = await openSession({

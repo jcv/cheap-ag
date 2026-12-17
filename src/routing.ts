@@ -155,6 +155,46 @@ export type ModelsConfig = { implement?: string; medium?: string; hard?: string;
 export const DIFFICULTIES = ["easy", "medium", "hard"] as const;
 export type Difficulty = (typeof DIFFICULTIES)[number];
 
+export const TASK_TIERS = ["light", "standard", "hard"] as const;
+export type TaskTier = (typeof TASK_TIERS)[number];
+export const EFFORT_LEVELS = ["low", "medium", "high", "max"] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+export type RouteSource = "override" | "judge" | "default";
+export type TierConfig = { model?: string; effort?: EffortLevel; reproByTurns?: number; maxTurns?: number };
+export type WorkerRoute = {
+  tier: TaskTier;
+  model?: string;
+  effort: EffortLevel;
+  reproByTurns: number;
+  maxTurns: number;
+  source: RouteSource;
+};
+
+/** Undefined models inherit the provider's configured implement/hard role at launch. */
+export const DEFAULT_TIERS: Record<TaskTier, Required<Omit<TierConfig, "model">> & Pick<TierConfig, "model">> = {
+  light: { model: undefined, effort: "low", reproByTurns: 30, maxTurns: 25 },
+  standard: { model: undefined, effort: "medium", reproByTurns: 30, maxTurns: 25 },
+  hard: { model: undefined, effort: "high", reproByTurns: 90, maxTurns: 75 },
+};
+
+export function resolveWorkerRoute(opts: {
+  tier: TaskTier;
+  effort?: EffortLevel;
+  model?: string;
+  configTiers?: Partial<Record<TaskTier, TierConfig>>;
+  source: RouteSource;
+}): WorkerRoute {
+  const configured = opts.configTiers?.[opts.tier];
+  const base = { ...DEFAULT_TIERS[opts.tier], ...configured };
+  return {
+    tier: opts.tier,
+    ...base,
+    ...(opts.model !== undefined ? { model: opts.model } : { model: base.model }),
+    effort: opts.effort ?? base.effort,
+    source: opts.source,
+  };
+}
+
 /** The model a job implements on: hard takes the hard model, else the medium one; medium the medium one; easy or no hint `implement`. */
 export const tierModel = (r: Route, d?: Difficulty) => (d === "hard" ? r.hard ?? r.medium : d === "medium" ? r.medium : undefined) ?? r.implement;
 

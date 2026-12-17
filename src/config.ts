@@ -1,13 +1,15 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { PRESET_NAMES, type ModelsConfig, type Preset } from "./routing.js";
+import { EFFORT_LEVELS, PRESET_NAMES, TASK_TIERS, type ModelsConfig, type Preset, type TaskTier, type TierConfig } from "./routing.js";
 
 /** Optional settings: the repo's `cheapag.json` overrides the user's `~/.config/cheapag/config.json` (spec E4). */
 export type Config = {
   test_cmd?: string; integration_cmd?: string; link_dirs: string[]; allow_commands: string[]; limits: Limits; retention: Retention;
   models: ModelsConfig; preset?: Preset; escalation_skip_at: number; guard_lines: number; hard_tasks: HardTasks; takeover: TakeOver;
   on_blocked_command: OnBlockedCommand;
+  tiers?: Partial<Record<TaskTier, TierConfig>>;
+  judgeEnabled?: boolean;
 };
 /** Whether a command off the allow list pauses the job for the user, or is refused as before (ticket 69). */
 export const ON_BLOCKED_COMMAND = ["ask", "deny"] as const;
@@ -33,6 +35,7 @@ const DEFAULTS: Config = {
   hard_tasks: "delegate",
   takeover: "ask",
   on_blocked_command: "ask",
+  judgeEnabled: true,
 };
 // build output is never linked: a job must build its own (ADR-0003)
 const BUILD_OUTPUT = /^(dist|build|out|\.next|\.nuxt|target|coverage)$/;
@@ -184,6 +187,9 @@ export function loadConfig(root: string): Config {
     limits: { ...DEFAULTS.limits, ...mine.limits, ...repo.limits },
     retention: { ...DEFAULTS.retention, ...mine.retention, ...repo.retention },
     models: { ...mine.models, ...repo.models },
+    ...((mine.tiers || repo.tiers) && {
+      tiers: Object.fromEntries(TASK_TIERS.map((tier) => [tier, { ...mine.tiers?.[tier], ...repo.tiers?.[tier] }])),
+    }),
   };
 }
 
@@ -202,7 +208,7 @@ function read(file: string): Partial<Omit<Config, "limits" | "retention">> & { l
     throw new Error(`${file} is not valid JSON: ${(err as Error).message}`);
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${file} must hold a JSON object`);
-  const { test_cmd, integration_cmd, link_dirs, allow_commands, limits, retention, models, escalation_skip_at, guard_lines, hard_tasks, takeover, on_blocked_command, local, ollama, preset, provider } = value as Record<string, unknown>;
+  const { test_cmd, integration_cmd, link_dirs, allow_commands, limits, retention, models, tiers, judgeEnabled, escalation_skip_at, guard_lines, hard_tasks, takeover, on_blocked_command, local, ollama, preset, provider } = value as Record<string, unknown>;
   if (provider !== undefined) {
     if (file !== userConfigFile()) throw new Error(`${file}: provider can only be set in ${userConfigFile()}`);
     if (typeof provider !== "string") throw new Error(`${file}: provider must be a provider id, e.g. opencode-go; switch with cheapag provider`);
@@ -257,6 +263,22 @@ function read(file: string): Partial<Omit<Config, "limits" | "retention">> & { l
       throw new Error(`${file}: models.variants must map provider/model names to an effort, e.g. {"opencode-go/deepseek-v4.1-flash": "high"}`);
     }
   }
+  if (tiers !== undefined && (typeof tiers !== "object" || tiers === null || Array.isArray(tiers))) throw new Error(`${file}: tiers must be an object`);
+  for (const tier of TASK_TIERS) {
+    const entry = (tiers as Record<string, unknown> | undefined)?.[tier];
+    if (entry === undefined) continue;
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error(`${file}: tiers.${tier} must be an object`);
+    const values = entry as Record<string, unknown>;
+    if (values.model !== undefined && (typeof values.model !== "string" || !values.model.trim())) throw new Error(`${file}: tiers.${tier}.model must be a non-empty model name`);
+    if (values.effort !== undefined && !EFFORT_LEVELS.includes(values.effort as TierConfig["effort"] & string)) {
+      throw new Error(`${file}: tiers.${tier}.effort must be one of ${EFFORT_LEVELS.join(", ")}`);
+    }
+    for (const key of ["reproByTurns", "maxTurns"] as const) {
+      const v = values[key];
+      if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v <= 0)) throw new Error(`${file}: tiers.${tier}.${key} must be a positive whole number`);
+    }
+  }
+  if (judgeEnabled !== undefined && typeof judgeEnabled !== "boolean") throw new Error(`${file}: judgeEnabled must be true or false`);
   if (escalation_skip_at !== undefined && (typeof escalation_skip_at !== "number" || !(escalation_skip_at > 0 && escalation_skip_at <= 1))) {
     throw new Error(`${file}: escalation_skip_at must be a number above 0 and at most 1`);
   }
@@ -289,6 +311,8 @@ function read(file: string): Partial<Omit<Config, "limits" | "retention">> & { l
     limits: caps,
     retention: keep,
     ...(models !== undefined && { models: roles as ModelsConfig }),
+    ...(tiers !== undefined && { tiers: tiers as Config["tiers"] }),
+    ...(judgeEnabled !== undefined && { judgeEnabled: judgeEnabled as boolean }),
     ...(preset !== undefined && { preset: preset as Preset }),
     ...(escalation_skip_at !== undefined && { escalation_skip_at }),
     ...(guard_lines !== undefined && { guard_lines }),

@@ -52,6 +52,14 @@ You implement the plan step marked >>> CURRENT STEP(S), in this repository, by e
 - If you cannot call finish, end your last message with a fenced cheapag-result block holding the same fields.
 `;
 
+export const JUDGE_AGENT = "cheapag-judge";
+const JUDGE_PROMPT = `---
+description: Cheap Agent task-tier judge. Classifies one delegated task.
+mode: primary
+---
+Classify the delegated coding task as light, standard, or hard. Use light for a small mechanical change, standard for an ordinary localized change, and hard for broad, subtle, or architecturally difficult work. Do not use tools or explain. Return exactly {"tier":"light"|"standard"|"hard"}.
+`;
+
 // The research worker reports in its final text, not a custom tool: its ruleset stays exactly read, glob, grep, list
 const RESEARCH_PROMPT = `---
 description: Cheap Agent research worker. Answers questions about this repository, read-only.
@@ -142,6 +150,7 @@ export function writeConfigDir(dir: string, config: string) {
   seedConfigInstall(dir);
   seedConfigInstall(join(opencodeConfigHome(dir), "opencode"));
   writeFileSync(join(dir, "agents", "cheapag-worker.md"), WORKER_PROMPT);
+  writeFileSync(join(dir, "agents", "cheapag-judge.md"), JUDGE_PROMPT);
   writeFileSync(join(dir, "agents", "cheapag-research.md"), RESEARCH_PROMPT);
   writeFileSync(join(dir, "tools", "finish.ts"), FINISH_TOOL_SOURCE);
   writeFileSync(join(dir, "plugins", "cheapag-secrets.js"), SECRETS_PLUGIN);

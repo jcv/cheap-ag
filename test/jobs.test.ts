@@ -60,7 +60,7 @@ test("turn cap during a self-fix: aborted, last check passes → PARTIAL with mi
   const job = jobOf(text);
   expect(text).toBe([
     `PARTIAL ${job} step=1 files=1 +1/-0 tests=pass turns=3 cost=$0.000 fix=1`,
-    "summary: hello added",
+    "summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, judge)] hello added",
     "changed:",
     "  A src/hello.ts +1",
     "missing:",

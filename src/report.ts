@@ -1,4 +1,5 @@
 import type { Changed } from "./workspace.js";
+import type { WorkerRoute } from "./routing.js";
 
 /**
  * Report: renders `cheapag/1` result blocks (spec Result format contract, D3–D9) from records. Pure: no I/O.
@@ -40,6 +41,7 @@ export type JobRecord = {
   tests?: "pass" | "fail" | "none";
   selfFix: number;
   models: { requested: string; final: string; escalated: boolean };
+  route?: Omit<WorkerRoute, "model"> & { model: string };
   /** The de-noised tail of the last failing verify command: the command first, then indented lines. */
   error?: string[];
   /** `env`: the failing check could not run (missing tool, broken Node), so the code may still be fine. */
@@ -204,7 +206,10 @@ function layout(r: JobRecord, c: Cuts, compact = false) {
   // a worker with no summary has nothing to put there: `found:` leads instead
   const lead = !compacted && r.summary === NO_SUMMARY && has("found") && r.found;
   if (lead) lines.push(...wrap(`found: ${oneLine(r.found!)}`));
-  if (!compacted && r.summary && !lead) lines.push(`summary: ${clip(oneLine(r.summary), c.summary)}`);
+  if (!compacted && r.summary && !lead) {
+    const route = r.route && `[route: ${r.route.model}@${r.route.effort} (${r.route.tier}, ${r.route.source})] `;
+    lines.push(`summary: ${route ?? ""}${clip(oneLine(r.summary), c.summary)}`);
+  }
   // D5: a BLOCKED block counts its files in the headline but lists them only once the job settles
   if (!compacted && r.changed.length && r.status !== "BLOCKED") {
     lines.push("changed:", ...r.changed.slice(0, c.changed).map((x) => `  ${x.status} ${x.path}${x.add ? ` +${x.add}` : ""}${x.del ? ` -${x.del}` : ""}`));
