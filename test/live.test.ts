@@ -16,8 +16,12 @@ import { callText, slow, startServer, tempRepo } from "./harness.js";
  */
 const key = process.env.OPENROUTER_API_KEY;
 const live = test.skipIf(!process.env.CHEAPAG_LIVE || !key);
+/** The delegate and judge checks also run direct against DeepSeek when DEEPSEEK_API_KEY is set, to compare spend by path. */
+const PROVIDER_KEYS = { openrouter: key, deepseek: process.env.DEEPSEEK_API_KEY };
+const liveProviders = (Object.entries(PROVIDER_KEYS) as [string, string | undefined][]).filter(([, k]) => process.env.CHEAPAG_LIVE && k);
+const perProvider = liveProviders.length ? test.each(liveProviders) : test.skip.each([["none", undefined]]);
 
-live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
+perProvider("a one-step delegate on %s lands OK, uncommitted", async (provider, providerKey) => {
   const repo = tempRepo();
   onTestFinished(repo.cleanup);
   mkdirSync(join(repo.dir, ".plan"));
@@ -29,7 +33,7 @@ live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
     "done-when: `grep -qx \"hello from cheapag\" hello.txt` succeeds",
     "",
   ].join("\n"));
-  const server = await startServer({ cwd: repo.dir, logins: { openrouter: key! }, allow: [] });
+  const server = await startServer({ cwd: repo.dir, logins: { [provider]: providerKey! }, allow: [] });
   onTestFinished(server.close);
 
   const progress: string[] = [];
@@ -38,7 +42,9 @@ live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
     timeout: 300_000,
   });
   const text = (result.content as { text: string }[])[0].text;
-  console.log(`LIVE delegate block:\n${text}\nprogress: ${JSON.stringify(progress)}`);
+  console.log(`LIVE ${provider} delegate block:\n${text}\nprogress: ${JSON.stringify(progress)}`);
+  const spend = join(server.home, "state", "cheapag", "spend.jsonl");
+  console.log(`LIVE ${provider} delegate spend ledger: ${existsSync(spend) ? readFileSync(spend, "utf8").trim() : "(none)"}`);
   expect(text).toMatch(/^OK j[0-9a-z]{4} step=1 .* tests=pass /);
   const reported = !text.includes("worker did not report");
   expect(readFileSync(join(repo.dir, "hello.txt"), "utf8").trim()).toBe("hello from cheapag");
@@ -63,7 +69,7 @@ live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
   console.log(`LIVE worker called finish: ${reported}`);
 }, slow(300_000));
 
-live("the pre-flight judge on a real model: sandboxed StructuredOutput verdicts, latency and fail-open rate", async () => {
+perProvider("the pre-flight judge on %s: sandboxed StructuredOutput verdicts, latency, fail-open rate and spend", async (provider, providerKey) => {
   const repo = tempRepo();
   onTestFinished(repo.cleanup);
   mkdirSync(join(repo.dir, ".plan"));
@@ -72,11 +78,15 @@ live("the pre-flight judge on a real model: sandboxed StructuredOutput verdicts,
     "## 1 flag\nfiles: src/cli.ts\ndo: add a --verbose flag to the CLI argument parser and print parsed options when it is set\ndone-when: `test -f src/cli.ts`",
     "## 1 cache\nfiles: src/store.ts, src/cache.ts, src/api.ts\ndo: replace the in-memory store with a write-through LRU cache shared across API handlers, keeping reads consistent under concurrent writes\ndone-when: `test -f src/cache.ts`",
   ];
-  const server = await startServer({ cwd: repo.dir, logins: { openrouter: key! }, allow: [] });
+  const server = await startServer({ cwd: repo.dir, logins: { [provider]: providerKey! }, allow: [] });
   onTestFinished(server.close);
-  const observed: { route: any; ms: number }[] = [];
+  const ledger = join(server.home, "state", "cheapag", "spend.jsonl");
+  const lines = () => (existsSync(ledger) ? readFileSync(ledger, "utf8").trim().split("\n").filter(Boolean) : []);
+  const observed: { route: any; ms: number; judgeSpend: string[] }[] = [];
   for (const [i, body] of tasks.entries()) {
     writeFileSync(join(repo.dir, ".plan", `judge${i}.md`), `# Judge ${i}\n${body}\n`);
+    await new Promise((r) => setTimeout(r, 1_000)); // a cancelled job's own spend lands before the mark
+    const mark = lines().length;
     const started = Date.now();
     const text = await callText(server.client, "delegate", { plan: `.plan/judge${i}.md`, steps: "1", wait: false });
     const job = text.match(/(j[0-9a-z]{4})/)![1];
@@ -86,12 +96,12 @@ live("the pre-flight judge on a real model: sandboxed StructuredOutput verdicts,
       await new Promise((r) => setTimeout(r, 100));
       route = existsSync(request) ? JSON.parse(readFileSync(request, "utf8")).route : undefined;
     }
-    observed.push({ route, ms: Date.now() - started });
+    // the judge's spend is in the ledger before its route is written, and the worker has not run yet
+    observed.push({ route, ms: Date.now() - started, judgeSpend: lines().slice(mark) });
     await callText(server.client, "jobs", { action: "cancel", job }).catch(() => "");
   }
-  const ledger = join(server.home, "state", "cheapag", "spend.jsonl");
-  console.log(`LIVE judge routes: ${JSON.stringify(observed)}`);
-  console.log(`LIVE spend ledger: ${existsSync(ledger) ? readFileSync(ledger, "utf8").trim() : "(none)"}`);
+  console.log(`LIVE ${provider} judge routes: ${JSON.stringify(observed)}`);
+  console.log(`LIVE ${provider} spend ledger after cancels: ${lines().join("\n") || "(none)"}`);
   for (const o of observed) expect(o.route).toBeDefined();
   // at least one real verdict: StructuredOutput works under the judge's deny-all ruleset
   expect(observed.some((o) => o.route.source === "judge")).toBe(true);
