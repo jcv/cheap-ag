@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { createOpencodeClient, type Event } from "@opencode-ai/sdk/v2";
 import { expect, onTestFinished, test } from "vitest";
 import { opencodeBinary, opencodeEnvironment } from "../src/opencode.js";
@@ -46,7 +47,9 @@ live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
 
   // protocol facts ticket 03 inferred from the SDK types, as observed on the real server
   const job = text.match(/^OK (j[0-9a-z]{4})/)![1];
-  const events = readFileSync(join(repo.dir, ".cheapag", "jobs", job, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Event);
+  // a settled job's log is compressed (ticket 49)
+  const log = join(repo.dir, ".cheapag", "jobs", job, "events.jsonl");
+  const events = (existsSync(log) ? readFileSync(log, "utf8") : gunzipSync(readFileSync(`${log}.gz`)).toString("utf8")).trim().split("\n").map((l) => JSON.parse(l) as Event);
   const costs = new Map<string, number[]>();
   for (const e of events) if (e.type === "message.updated" && e.properties.info.role === "assistant") costs.set(e.properties.info.id, [...(costs.get(e.properties.info.id) ?? []), e.properties.info.cost]);
   const finish = events.find((e) => e.type === "message.part.updated" && e.properties.part.type === "tool" && e.properties.part.tool === "finish" && e.properties.part.state.status === "completed");
@@ -58,6 +61,40 @@ live("a one-step delegate on OpenRouter lands OK, uncommitted", async () => {
   // a real model sometimes just stops after checking its work; the placeholder covers that, so this is logged, not
   // asserted. That `finish` is allowed at all is pinned in delegate.test.ts.
   console.log(`LIVE worker called finish: ${reported}`);
+}, slow(300_000));
+
+live("the pre-flight judge on a real model: sandboxed StructuredOutput verdicts, latency and fail-open rate", async () => {
+  const repo = tempRepo();
+  onTestFinished(repo.cleanup);
+  mkdirSync(join(repo.dir, ".plan"));
+  const tasks = [
+    "## 1 typo\nfiles: README.md\ndo: fix the typo 'fixtrue' in README.md\ndone-when: `test -f README.md`",
+    "## 1 flag\nfiles: src/cli.ts\ndo: add a --verbose flag to the CLI argument parser and print parsed options when it is set\ndone-when: `test -f src/cli.ts`",
+    "## 1 cache\nfiles: src/store.ts, src/cache.ts, src/api.ts\ndo: replace the in-memory store with a write-through LRU cache shared across API handlers, keeping reads consistent under concurrent writes\ndone-when: `test -f src/cache.ts`",
+  ];
+  const server = await startServer({ cwd: repo.dir, logins: { openrouter: key! }, allow: [] });
+  onTestFinished(server.close);
+  const observed: { route: any; ms: number }[] = [];
+  for (const [i, body] of tasks.entries()) {
+    writeFileSync(join(repo.dir, ".plan", `judge${i}.md`), `# Judge ${i}\n${body}\n`);
+    const started = Date.now();
+    const text = await callText(server.client, "delegate", { plan: `.plan/judge${i}.md`, steps: "1", wait: false });
+    const job = text.match(/(j[0-9a-z]{4})/)![1];
+    const request = join(repo.dir, ".cheapag", "jobs", job, "request.json");
+    let route: any;
+    while (!route && Date.now() - started < 60_000) {
+      await new Promise((r) => setTimeout(r, 100));
+      route = existsSync(request) ? JSON.parse(readFileSync(request, "utf8")).route : undefined;
+    }
+    observed.push({ route, ms: Date.now() - started });
+    await callText(server.client, "jobs", { action: "cancel", job }).catch(() => "");
+  }
+  const ledger = join(server.home, "state", "cheapag", "spend.jsonl");
+  console.log(`LIVE judge routes: ${JSON.stringify(observed)}`);
+  console.log(`LIVE spend ledger: ${existsSync(ledger) ? readFileSync(ledger, "utf8").trim() : "(none)"}`);
+  for (const o of observed) expect(o.route).toBeDefined();
+  // at least one real verdict: StructuredOutput works under the judge's deny-all ruleset
+  expect(observed.some((o) => o.route.source === "judge")).toBe(true);
 }, slow(300_000));
 
 live("abort on a real session: observed event sequence", async () => {
