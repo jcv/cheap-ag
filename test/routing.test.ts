@@ -1,12 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
-import { startFakeOpencode, type Action } from "./fake-opencode.js";
+import { startFakeOpencode, type Action, type FakeProvider } from "./fake-opencode.js";
 import { allowRepo, callText, homeEnv, startServer, tempRepo, type Logins } from "./harness.js";
 import { loadConfig } from "../src/config.js";
 import { PROVIDERS } from "../src/credentials.js";
 import { parsePlan } from "../src/plan.js";
-import { clock, DEFAULT_TIERS, effectiveModels, fullRoute, modelName, PRESETS, presetOf, resolveWorkerRoute, routeModels, tierModel, type Difficulty, type ModelsConfig } from "../src/routing.js";
+import { clock, effectiveModels, fullRoute, modelName, PRESETS, presetOf, resolveWorkerRoute, routeModels, tierModel, type Difficulty, type ModelsConfig } from "../src/routing.js";
 import { instructions } from "../src/server.js";
 
 /** Model routing through the MCP seam: provider limits, fallbacks, the allowlist, escalation skip, spend and billing. */
@@ -18,11 +18,11 @@ const GO_LIMIT = (next?: number): Action => ({
   retry: { reason: "account_rate_limit", message: "5h usage limit reached. It will reset in 2 hours 14 minutes. To continue using this model now, enable usage from your available balance", next },
 });
 
-async function scenario(opts: { scripts: Action[][]; logins?: Logins; allow?: string[]; doneWhen?: string; ledger?: { model: string; costUsd: number }[]; env?: Record<string, string> }) {
+async function scenario(opts: { scripts: Action[][]; logins?: Logins; allow?: string[]; doneWhen?: string; ledger?: { model: string; costUsd: number }[]; env?: Record<string, string>; providers?: FakeProvider[] }) {
   const repo = tempRepo();
   onTestFinished(repo.cleanup);
   writeFileSync(join(repo.dir, "plan.md"), PLAN(opts.doneWhen));
-  const fake = await startFakeOpencode();
+  const fake = await startFakeOpencode({ providers: opts.providers });
   onTestFinished(fake.close);
   for (const s of opts.scripts) fake.script(...s);
   const server = await startServer({ cwd: repo.dir, env: { CHEAPAG_OPENCODE_URL: fake.url, ...opts.env }, logins: opts.logins ?? { "opencode-go": "k" }, allow: opts.allow ?? [] });
@@ -202,30 +202,91 @@ test("delegate tier/model/effort overrides skip the judge and reach the worker a
 });
 
 test.each([
-  { tier: "light", effort: "low" },
-  { tier: "standard", effort: "medium" },
-  { tier: "hard", effort: "high" },
-] as const)("a $tier judge verdict selects its route and effort", async ({ tier, effort }) => {
-  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
-  fake.scriptFor(">>> CHEAPAG TASK TIER", { text: `{"tier":"${tier}"}` });
+  { tier: "light", maxTurns: 25 },
+  { tier: "standard", maxTurns: 25 },
+  { tier: "hard", maxTurns: 75 },
+] as const)("a $tier judge verdict selects its route; with no effort set, none is sent", async ({ tier, maxTurns }) => {
+  const { repo, fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
+  fake.scriptFor(">>> CHEAPAG TASK TIER", { structured: { tier } });
   const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
-  expect(text).toContain(`summary: [route: opencode-go/deepseek-v4.1-flash@${effort} (${tier}, judge)] wrote hello\n`);
+  expect(text).toContain(`summary: [route: opencode-go/deepseek-v4.1-flash (${tier}, judge)] wrote hello\n`);
   expect(fake.recorded.judgeSessions).toHaveLength(1);
-  expect(fake.recorded.judgePrompts[0]).toMatchObject({ agent: "cheapag-judge", variant: "low", format: { type: "json_schema" } });
-  expect(fake.recorded.prompts[0].variant).toBe(effort);
-  expect(record(text).route).toMatchObject({ tier, effort, source: "judge" });
+  expect(fake.recorded.judgePrompts[0]).toMatchObject({ agent: "cheapag-judge", format: { type: "json_schema" } });
+  expect(fake.recorded.prompts[0].variant).toBeUndefined();
+  expect(record(text).route).toEqual({ tier, maxTurns, reproByTurns: maxTurns === 75 ? 90 : 30, source: "judge", model: "opencode-go/deepseek-v4.1-flash" });
+  // sandboxed: no tool but StructuredOutput, in an empty folder of its own, and its session removed after the verdict
+  const judge = fake.recorded.judgeSessions[0];
+  expect(judge.permission).toEqual([{ permission: "*", pattern: "*", action: "deny" }, { permission: "StructuredOutput", pattern: "*", action: "allow" }]);
+  expect(judge.directory).not.toBe(repo.dir);
+  expect(judge.directory).toMatch(/cheapag-judge-/);
+  await expect.poll(() => fake.recorded.deleted).toContain(judge.id);
+});
+
+test("the judge asks for effort low when the catalog offers it, and its cost counts toward the job and the ledger", async () => {
+  const providers: FakeProvider[] = [{ id: "opencode-go", models: [{ id: "deepseek-v4.1-flash", name: "Flash", toolcall: true, input: 0.1, output: 0.2, context: 128_000, variants: ["low", "high"] }] }];
+  const { fake, server, record, ledger } = await scenario({ scripts: [[EDIT, FINISH]], providers });
+  fake.scriptFor(">>> CHEAPAG TASK TIER", { usage: { cost: 0.25 } }, { structured: { tier: "light" } });
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
+  expect(fake.recorded.judgePrompts[0].variant).toBe("low");
+  expect(fake.recorded.prompts[0].variant).toBeUndefined();
+  expect(record(text).usage.costUsd).toBeGreaterThanOrEqual(0.25);
+  expect(text.split("\n")[0]).toMatch(/ cost=\$0\.2\d\d/);
+  expect(readFileSync(ledger, "utf8")).toContain('"costUsd":0.25');
+});
+
+test("a model's configured variant survives routing; an explicit effort replaces it, and one the catalog lacks fails the job", async () => {
+  const providers: FakeProvider[] = [{ id: "opencode-go", models: [{ id: "deepseek-v4.1-flash", name: "Flash", toolcall: true, input: 0.1, output: 0.2, context: 128_000, variants: ["high", "max"] }] }];
+  const { repo, fake, server, record } = await scenario({ scripts: [[EDIT, FINISH], [EDIT, FINISH]], providers });
+  writeFileSync(join(repo.dir, "cheapag.json"), JSON.stringify({ models: { variants: { "opencode-go/deepseek-v4.1-flash": "high" } } }));
+  const pinned = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
+  expect(fake.recorded.prompts[0].variant).toBe("high");
+  expect(pinned).toContain("[route: opencode-go/deepseek-v4.1-flash@high (standard, judge)]");
+  expect(record(pinned).route).toMatchObject({ effort: "high", source: "judge" });
+
+  const explicit = await callText(server.client, "delegate", { plan: "plan.md", steps: "1", effort: "max" });
+  expect(fake.recorded.prompts.at(-1)!.variant).toBe("max");
+  expect(explicit).toContain("@max (standard, override)]");
+
+  const missing = await callText(server.client, "delegate", { plan: "plan.md", steps: "1", effort: "low" });
+  expect(missing).toMatch(/^FAIL /);
+  expect(missing).toContain("opencode-go/deepseek-v4.1-flash has no effort low; it has: high, max");
+  expect(fake.recorded.prompts).toHaveLength(2);
+});
+
+test("turn budgets and model come from one basis: a step's difficulty beats the call's tier, the call's tier beats its difficulty", async () => {
+  const { repo, fake, server, record } = await scenario({ scripts: [[EDIT, FINISH], [EDIT, FINISH]] });
+  const delegate = (args: Record<string, unknown>) => callText(server.client, "delegate", { plan: "plan.md", steps: "1", ...args });
+
+  const light = await delegate({ tier: "light", difficulty: "hard" });
+  expect(record(light).route).toMatchObject({ tier: "light", maxTurns: 25, reproByTurns: 30, source: "override" });
+  expect(fake.recorded.sessions[0].model).toEqual({ providerID: "opencode-go", id: "deepseek-v4.1-flash" });
+
+  writeFileSync(join(repo.dir, "plan.md"), PLAN().replace("done-when:", "difficulty: hard\ndone-when:"));
+  const hard = await delegate({ tier: "light" });
+  expect(record(hard).route).toMatchObject({ tier: "hard", maxTurns: 75, reproByTurns: 90, source: "override" });
+  expect(record(hard).difficulty).toBe("hard");
+  expect(fake.recorded.judgeSessions).toEqual([]);
+});
+
+test("a tiers model the repo's consent does not allow fails the job by name, never runs on the default", async () => {
+  const { repo, fake, server } = await scenario({ scripts: [[EDIT, FINISH]] });
+  writeFileSync(join(repo.dir, "cheapag.json"), JSON.stringify({ tiers: { hard: { model: "opencode-go/not-allowed" } } }));
+  const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1", tier: "hard" });
+  expect(text).toMatch(/^FAIL /);
+  expect(text).toContain("tiers.hard.model opencode-go/not-allowed is not allowed here");
+  expect(fake.recorded.sessions).toEqual([]);
 });
 
 test.each([
-  { name: "malformed JSON", actions: [{ text: "not JSON" }] as Action[] },
-  { name: "judge error", actions: [{ error: { name: "APIError", message: "judge unavailable" } }] as Action[] },
-  { name: "timeout", actions: [{ wait: 3_000 }] as Action[] },
-])("a judge $name fails open to the standard default route", async ({ actions }) => {
-  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]] });
+  { name: "malformed JSON", actions: [{ text: "not JSON" }] as Action[], judge: "unparsed" },
+  { name: "judge error", actions: [{ error: { name: "APIError", message: "judge unavailable" } }] as Action[], judge: "error" },
+  { name: "timeout", actions: [{ wait: 3_000 }] as Action[], judge: "timeout" },
+])("a judge $name fails open to the standard default route, and says why on the record", async ({ actions, judge }) => {
+  const { fake, server, record } = await scenario({ scripts: [[EDIT, FINISH]], env: { CHEAPAG_JUDGE_MS: "500" } });
   fake.scriptFor(">>> CHEAPAG TASK TIER", ...actions);
   const text = await callText(server.client, "delegate", { plan: "plan.md", steps: "1" });
-  expect(text).toContain("summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, default)] wrote hello\n");
-  expect(record(text).route).toMatchObject({ tier: "standard", source: "default", maxTurns: 25, reproByTurns: 30 });
+  expect(text).toContain("summary: [route: opencode-go/deepseek-v4.1-flash (standard, default)] wrote hello\n");
+  expect(record(text).route).toMatchObject({ tier: "standard", source: "default", maxTurns: 25, reproByTurns: 30, judge });
   expect(fake.recorded.prompts).toHaveLength(1);
 });
 
@@ -280,18 +341,15 @@ test("config models: the job runs on the configured implement model; a malformed
   expect(await delegate()).toMatch(/^FAIL reason: .*cheapag\.json: models\.fallback must be a list of provider\/model names$/);
 });
 
-test("resolveWorkerRoute merges tier config over defaults, then applies caller model and effort overrides", () => {
-  expect(resolveWorkerRoute({ tier: "light", source: "judge" })).toEqual({ tier: "light", ...DEFAULT_TIERS.light, source: "judge" });
+test("resolveWorkerRoute: tier config over the job's budget, then the caller's model and effort; no effort unless one is set", () => {
+  const budget = { maxTurns: 25, reproByTurns: 30 };
+  expect(resolveWorkerRoute({ tier: "light", source: "judge", budget })).toEqual({ tier: "light", maxTurns: 25, reproByTurns: 30, source: "judge" });
   expect(resolveWorkerRoute({
-    tier: "standard",
-    source: "judge",
+    tier: "standard", source: "judge", budget,
     configTiers: { standard: { model: "opencode-go/qwen3.7-plus", effort: "high", maxTurns: 41 } },
-  })).toEqual({
-    tier: "standard", model: "opencode-go/qwen3.7-plus", effort: "high", maxTurns: 41,
-    reproByTurns: DEFAULT_TIERS.standard.reproByTurns, source: "judge",
-  });
+  })).toEqual({ tier: "standard", model: "opencode-go/qwen3.7-plus", effort: "high", maxTurns: 41, reproByTurns: 30, source: "judge" });
   expect(resolveWorkerRoute({
-    tier: "hard", source: "override", model: "opencode-go/kimi-k3", effort: "max",
+    tier: "hard", source: "override", model: "opencode-go/kimi-k3", effort: "max", budget,
     configTiers: { hard: { model: "opencode-go/glm-5.3", effort: "low", reproByTurns: 7, maxTurns: 42 } },
   })).toEqual({ tier: "hard", model: "opencode-go/kimi-k3", effort: "max", reproByTurns: 7, maxTurns: 42, source: "override" });
 });

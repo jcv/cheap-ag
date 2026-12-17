@@ -132,7 +132,7 @@ test("a single step runs in a worktree and lands OK, uncommitted, with the resul
   const job = jobOf(text);
   expect(text).toBe([
     `OK ${job} step=1 files=2 +3/-0 tests=none turns=3 cost=$0.002`,
-    "summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, judge)] added hello constant and README note",
+    "summary: [route: opencode-go/deepseek-v4.1-flash (standard, judge)] added hello constant and README note",
     "changed:",
     "  M README.md +2",
     "  A src/hello.ts +1",

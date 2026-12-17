@@ -48,6 +48,9 @@ test("tiers and judgeEnabled stay optional, merge across user and repo config, a
   expect(() => loadConfig(setup({ judgeEnabled: "no" }).dir)).toThrow("judgeEnabled must be true or false");
   expect(() => loadConfig(setup({ tiers: { light: { effort: "extreme" } } }).dir)).toThrow("tiers.light.effort must be one of low, medium, high, max");
   expect(() => loadConfig(setup({ tiers: { standard: { maxTurns: 0 } } }).dir)).toThrow("tiers.standard.maxTurns must be a positive whole number");
+  expect(() => loadConfig(setup({ tiers: { hrad: { effort: "max" } } }).dir)).toThrow("tiers.hrad is not a tier; use light, standard, hard");
+  expect(() => loadConfig(setup({ tiers: { hard: { max_turns: 90 } } }).dir)).toThrow("tiers.hard.max_turns is not a setting; use model, effort, reproByTurns, maxTurns");
+  expect(() => loadConfig(setup({ tiers: { hard: { model: "qwen3.7-plus" } } }).dir)).toThrow("tiers.hard.model must be a provider/model name");
 });
 
 test("on_blocked_command: ask is the default; deny stays; anything else is named", () => {

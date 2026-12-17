@@ -161,36 +161,40 @@ export const EFFORT_LEVELS = ["low", "medium", "high", "max"] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 export type RouteSource = "override" | "judge" | "default";
 export type TierConfig = { model?: string; effort?: EffortLevel; reproByTurns?: number; maxTurns?: number };
+/** Why a judge verdict was not used, recorded so the fail-open rate can be measured. */
+export type JudgeFailure = "timeout" | "error" | "unparsed";
+/**
+ * How a job's worker runs. `effort` only when the caller or the tier config set one; otherwise the model's own configured
+ * variant applies. `judge` names a judge that ran and failed open.
+ */
 export type WorkerRoute = {
   tier: TaskTier;
   model?: string;
-  effort: EffortLevel;
+  effort?: EffortLevel;
   reproByTurns: number;
   maxTurns: number;
   source: RouteSource;
+  judge?: JudgeFailure;
 };
 
-/** Undefined models inherit the provider's configured implement/hard role at launch. */
-export const DEFAULT_TIERS: Record<TaskTier, Required<Omit<TierConfig, "model">> & Pick<TierConfig, "model">> = {
-  light: { model: undefined, effort: "low", reproByTurns: 30, maxTurns: 25 },
-  standard: { model: undefined, effort: "medium", reproByTurns: 30, maxTurns: 25 },
-  hard: { model: undefined, effort: "high", reproByTurns: 90, maxTurns: 75 },
-};
-
+/** The tier's config over the job's turn budget, then the caller's model and effort over both. */
 export function resolveWorkerRoute(opts: {
   tier: TaskTier;
+  source: RouteSource;
+  budget: { maxTurns: number; reproByTurns: number };
   effort?: EffortLevel;
   model?: string;
   configTiers?: Partial<Record<TaskTier, TierConfig>>;
-  source: RouteSource;
 }): WorkerRoute {
-  const configured = opts.configTiers?.[opts.tier];
-  const base = { ...DEFAULT_TIERS[opts.tier], ...configured };
+  const configured = opts.configTiers?.[opts.tier] ?? {};
+  const model = opts.model ?? configured.model;
+  const effort = opts.effort ?? configured.effort;
   return {
     tier: opts.tier,
-    ...base,
-    ...(opts.model !== undefined ? { model: opts.model } : { model: base.model }),
-    effort: opts.effort ?? base.effort,
+    ...(model !== undefined && { model }),
+    ...(effort !== undefined && { effort }),
+    maxTurns: configured.maxTurns ?? opts.budget.maxTurns,
+    reproByTurns: configured.reproByTurns ?? opts.budget.reproByTurns,
     source: opts.source,
   };
 }

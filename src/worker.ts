@@ -21,7 +21,8 @@ const MAX_PERMISSION_ASKS = 3;
 export type FinishReport = { summary: string; risks: string[]; review: string[]; missing: string[]; repro?: string; disagree?: string };
 export type Usage = { inputTokens: number; outputTokens: number; reasoningTokens: number; cacheRead: number; cacheWrite: number; costUsd: number };
 /** What one prompt of a session produced; `limit` when it was aborted on a provider limit, `httpStatus` of a provider error. */
-export type RunResult = { finish?: FinishReport; text: string; error?: string; limit?: Limit; httpStatus?: number; interrupted?: boolean };
+/** `structured`: the answer to a prompt sent with a json_schema `outputFormat`, which OpenCode returns through its forced StructuredOutput tool, not as text. */
+export type RunResult = { finish?: FinishReport; text: string; structured?: unknown; error?: string; limit?: Limit; httpStatus?: number; interrupted?: boolean };
 /** Session totals so far: `turns` are model rounds (assistant messages with tool calls), `calls` the tool calls; usage accumulates across every prompt; `spend` is cost per model name. */
 export type SessionTotals = { sessionID: string; turns: number; calls: number; usage: Usage; rejections: Rejection[]; spend: Record<string, number> };
 /** A tool call the ruleset denied outright, or a permission request auto-rejected. */
@@ -107,6 +108,7 @@ export async function openSession(opts: {
       let error: string | undefined;
       let httpStatus: number | undefined;
       let limit: Limit | undefined;
+      let structured: unknown;
 
       const variant = (model ?? opts.model).variant;
       const prompted = await client.session.promptAsync({
@@ -144,7 +146,8 @@ export async function openSession(opts: {
           if (part.type === "text") texts.set(part.id, { messageID: part.messageID, text: part.text });
           if (part.type === "reasoning") reasonings.set(part.id, { messageID: part.messageID, text: part.text });
         } else if (event.type === "message.updated" && event.properties.info.role === "assistant") {
-          const { id, cost, tokens, error: failed, providerID, modelID } = event.properties.info;
+          const { id, cost, tokens, error: failed, providerID, modelID, structured: answer } = event.properties.info;
+          if (answer !== undefined) structured = answer;
           // seen live on 1.19.0: some failures (e.g. abort) arrive only on the assistant message, with no session.error
           if (failed) {
             error ??= describe(failed);
@@ -260,7 +263,7 @@ export async function openSession(opts: {
       const text = [...texts.values()].filter((t) => t.messageID === last).map((t) => t.text).join("\n");
       // an interrupted prompt ends on OpenCode's abort error; that is the hand-over, not a worker failure
       if (interrupt?.aborted && !signal?.aborted) return { finish, text, interrupted: true };
-      return { finish, text, error, ...(httpStatus && { httpStatus }), ...(limit && { limit }) };
+      return { finish, text, ...(structured !== undefined && { structured }), error, ...(httpStatus && { httpStatus }), ...(limit && { limit }) };
     } finally {
       signal?.removeEventListener("abort", stop);
       interrupt?.removeEventListener("abort", stop);
@@ -295,10 +298,37 @@ export async function openSession(opts: {
     return true;
   }
 
-  return { get sessionID() { return sessionID; }, run, rotate, totals };
+  /** Deletes the session and its history; best effort, for one-shot sessions nobody resumes (the task-tier judge). */
+  async function remove() {
+    await client.session.delete({ sessionID, directory }).catch(() => undefined);
+  }
+
+  return { get sessionID() { return sessionID; }, run, rotate, totals, remove };
 }
 
 export type Session = Awaited<ReturnType<typeof openSession>>;
+
+/**
+ * The effort levels (OpenCode variants) the catalog lists for each model, to check an explicit effort before a job sends
+ * it. Undefined for a model the catalog does not list, or when the catalog cannot be read: nothing is then known either way.
+ */
+export async function modelEfforts(opencode: Opencode, directory: string): Promise<(model: WorkerModel) => string[] | undefined> {
+  try {
+    const client = createOpencodeClient({
+      baseUrl: opencode.url,
+      directory,
+      headers: { authorization: `Basic ${Buffer.from(`opencode:${opencode.password}`).toString("base64")}` },
+    });
+    const res = await client.config.providers({ directory }, { signal: AbortSignal.timeout(5_000) });
+    const providers = res.data?.providers ?? [];
+    return (model) => {
+      const listed = providers.find((p) => p.id === model.providerID)?.models[model.id];
+      return listed ? Object.keys(listed.variants ?? {}) : undefined;
+    };
+  } catch {
+    return () => undefined;
+  }
+}
 
 /**
  * Disposes the OpenCode instance for `directory`: nothing it still holds open then keeps the directory from being

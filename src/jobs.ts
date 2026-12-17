@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { gzipSync } from "node:zlib";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { redact, type Provider } from "./credentials.js";
@@ -8,11 +9,11 @@ import { holdOpencode, JUDGE_AGENT, type Opencode } from "./opencode.js";
 import { needsOf, overlap, parsePlan, PLAN_FORMAT, selectGroups, type Group, type Plan, type PlanStep } from "./plan.js";
 import { failBlock, permissionOptions, renderBatch, renderJob, type BatchRecord, type JobRecord, type PermissionBlock } from "./report.js";
 import { addAllowCommand, loadConfig, type Config } from "./config.js";
-import { projectScripts, workerRuleset } from "./permissions.js";
+import { projectScripts, workerRuleset, type Rule } from "./permissions.js";
 import { consentGate } from "./consent.js";
-import { chain, DIFFICULTIES, escalationSkip, modelName, recordSpend, resolveWorkerRoute, routeModels, runRouted, TASK_TIERS, tierModel, usedBalance, type Difficulty, type EffortLevel, type Route, type TaskTier, type TierConfig, type WorkerModel, type WorkerRoute } from "./routing.js";
+import { chain, DIFFICULTIES, escalationSkip, modelName, recordSpend, resolveWorkerRoute, routeModels, runRouted, TASK_TIERS, tierModel, usedBalance, type Difficulty, type EffortLevel, type JudgeFailure, type Route, type TaskTier, type WorkerModel, type WorkerRoute } from "./routing.js";
 import { checkAllows, envFailure, errorTail, runVerify, sameFailure, verifyCommands, type VerifyRun } from "./verify.js";
-import { finishReport, openSession, releaseDirectory, runSession, type FinishReport, type PermissionAnswer, type PermissionAsk, type Question, type RunResult, type Session } from "./worker.js";
+import { finishReport, modelEfforts, openSession, releaseDirectory, type FinishReport, type PermissionAnswer, type PermissionAsk, type Question, type RunResult, type Session, type Usage } from "./worker.js";
 import {
   callRoot, conflictPaths, createWorktree, git, hasCommits, jobWorktree, land, leftoverMarkers, operationInProgress, projectRoot, reapply, removeWorktree, withLock, worktreeDiff,
   type Changed, type Worktree,
@@ -99,8 +100,10 @@ function inlinePlan(root: string, req: DelegateRequest): { plan: string } | { fa
 /** What a tool call that may start workers gets from the server. */
 export type WorkerContext = { provider: Provider; opencode: (route: Route) => Promise<Opencode>; progress: Progress };
 
-const JUDGE_MS = 2_500;
-const JUDGE_MAX_TOKENS = 40;
+/** The judge's whole call, opening its session included. A test may shorten it with CHEAPAG_JUDGE_MS. */
+const JUDGE_MS = 8_000;
+/** Room for the StructuredOutput call; thinking is counted apart from output, so it does not eat this. */
+const JUDGE_MAX_TOKENS = 200;
 const JUDGE_FORMAT = {
   type: "json_schema" as const,
   schema: {
@@ -110,31 +113,73 @@ const JUDGE_FORMAT = {
     additionalProperties: false,
   },
 };
+/** No tool but the one OpenCode forces for a json_schema answer: the judge reads and changes nothing. */
+const JUDGE_RULESET: Rule[] = [{ permission: "*", pattern: "*", action: "deny" }, { permission: "StructuredOutput", pattern: "*", action: "allow" }];
+let judgeDir: string | undefined;
+/** An empty folder of its own, shared by every judge call, so its OpenCode instance never loads the user's checkout. */
+const judgeDirectory = () => (judgeDir ??= mkdtempSync(join(tmpdir(), "cheapag-judge-")));
 
-/** A bounded best-effort verdict; undefined sends the job through the standard default route. */
+const tierOf = (value: unknown): TaskTier | undefined => {
+  const tier = (value as { tier?: unknown } | undefined)?.tier;
+  return TASK_TIERS.find((t) => t === tier);
+};
+
+export type Judgment = { tier?: TaskTier; failure?: JudgeFailure; usage?: Usage; spend: Record<string, number> };
+
+/** A bounded best-effort verdict; no tier sends the job through the standard default route. Its spend is returned to be counted. */
 export async function judgeTaskTier(
   input: { files?: string | string[]; task: string; doneWhen?: string },
-  client: { opencode: Opencode; directory: string; model: WorkerModel },
-): Promise<TaskTier | undefined> {
+  client: { opencode: Opencode; model: WorkerModel; directory?: string },
+): Promise<Judgment> {
   const files = (Array.isArray(input.files) ? input.files : input.files?.split(",") ?? []).map((file) => file.trim()).filter(Boolean).slice(0, 10);
   const task = input.task.slice(0, 600);
   const doneWhen = input.doneWhen?.slice(0, 300);
-  const prompt = `>>> CHEAPAG TASK TIER\nClassify this coding task. Return exactly {"tier":"light"|"standard"|"hard"} and nothing else.\n${JSON.stringify({ files, task, ...(doneWhen !== undefined && { doneWhen }) })}`;
-  try {
-    const result = await runSession({
+  const prompt = `>>> CHEAPAG TASK TIER\nClassify this coding task as light, standard or hard.\n${JSON.stringify({ files, task, ...(doneWhen !== undefined && { doneWhen }) })}`;
+  const abort = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => (abort.abort(), resolve("timeout")), Number(process.env.CHEAPAG_JUDGE_MS) || JUDGE_MS);
+  });
+  let session: Session | undefined;
+  const work = (async () => {
+    session = await openSession({
       opencode: client.opencode,
-      directory: client.directory,
-      model: { ...client.model, variant: "low" },
+      directory: client.directory ?? judgeDirectory(),
+      model: client.model,
       agent: JUDGE_AGENT,
       passAgent: true,
+      permission: JUDGE_RULESET,
       maxTokens: JUDGE_MAX_TOKENS,
       outputFormat: JUDGE_FORMAT,
-      signal: AbortSignal.timeout(JUDGE_MS),
-      prompt,
+      signal: abort.signal,
       onEvent: () => {},
     });
-    if (result.error || result.interrupted) return undefined;
-    return result.text.match(/\{\s*"tier"\s*:\s*"(light|standard|hard)"\s*\}/)?.[1] as TaskTier | undefined;
+    return session.run(prompt);
+  })();
+  // the timer may win while the session is still opening: it is removed whenever it exists
+  void work.catch(() => undefined).then(() => session?.remove());
+  let tier: TaskTier | undefined;
+  let failure: JudgeFailure | undefined;
+  try {
+    const result = await Promise.race([work, expired]);
+    if (result === "timeout") failure = "timeout";
+    else {
+      // a verdict already given stands even if the token cap aborted the run after it
+      tier = tierOf(result.structured) ?? tierOf(/^\s*\{[\s\S]*\}\s*$/.test(result.text) ? safeJson(result.text) : undefined);
+      if (!tier) failure = result.error ? "error" : "unparsed";
+    }
+  } catch {
+    failure = "error";
+  } finally {
+    clearTimeout(timer);
+  }
+  const totals = (session as Session | undefined)?.totals();
+  return { ...(tier && { tier }), ...(failure && { failure }), ...(totals && { usage: totals.usage }), spend: totals?.spend ?? {} };
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
   } catch {
     return undefined;
   }
@@ -220,37 +265,59 @@ type GroupRun = Shared & {
 };
 
 const DIFFICULTY_TIER: Record<Difficulty, TaskTier> = { easy: "light", medium: "standard", hard: "hard" };
+/** A tier's turn budget when no difficulty sets it: light and standard keep the unhinted default, hard gets the hard one. */
 const TIER_SCALE: Record<TaskTier, number> = { light: 1, standard: 1, hard: 3 };
 
-async function workerRouteFor(g: GroupRun, difficulty: Difficulty | undefined): Promise<WorkerRoute> {
-  const { input, config } = g;
+type WorkerPlan = { route: WorkerRoute; model: WorkerModel; judged?: Judgment };
+
+/**
+ * The job's worker model and turn budgets, all from one basis so they never disagree: the plan step's difficulty, else
+ * the call's tier, else the call's difficulty, else the judge's verdict, else standard. Throws on a tier model the
+ * repo's consent does not allow, or an explicit effort the model's catalog entry does not offer.
+ */
+async function planWorker(g: GroupRun, stepDifficulty: Difficulty | undefined): Promise<WorkerPlan> {
+  const { input, config, route, opencode } = g;
+  const difficulty = stepDifficulty ?? (input.tier ? undefined : input.difficulty);
   const hinted = input.tier !== undefined || input.model !== undefined || input.effort !== undefined;
-  const tier = input.tier ?? (difficulty && DIFFICULTY_TIER[difficulty]) ?? "standard";
-  let source: WorkerRoute["source"] = hinted || difficulty ? "override" : "default";
-  let judged: TaskTier | undefined;
+  // read only when the judge runs or an effort was set
+  let catalog: ReturnType<typeof modelEfforts> | undefined;
+  const efforts = () => (catalog ??= modelEfforts(opencode, judgeDirectory()));
+  let judged: Judgment | undefined;
   if (!hinted && !difficulty && config.judgeEnabled !== false) {
+    const judge = route.implement;
     judged = await judgeTaskTier({
       files: g.group.steps.flatMap((s) => s.fields.files?.split(",") ?? []),
       task: g.group.steps.map((s) => `${s.title}\n${s.fields.do ?? ""}`).join("\n"),
       doneWhen: g.group.steps.map((s) => s.fields["done-when"] ?? "").join("\n"),
-    }, { opencode: g.opencode, directory: g.root, model: g.route.implement });
-    if (judged) source = "judge";
+    }, { opencode, model: (await efforts())(judge)?.includes("low") ? { ...judge, variant: "low" } : judge });
+    try {
+      recordSpend(judged.spend);
+    } catch {
+      // the ledger only steers later escalations: a write error must not change this job
+    }
   }
-  const configTiers = Object.fromEntries(TASK_TIERS.map((name) => {
-    const scale = difficulty === "medium" && name === "standard" ? 2 : TIER_SCALE[name];
-    return [name, {
-      maxTurns: config.limits.max_turns * scale,
-      reproByTurns: config.limits.repro_by_turns * scale,
-      ...config.tiers?.[name],
-    }];
-  })) as Partial<Record<TaskTier, TierConfig>>;
-  return resolveWorkerRoute({ tier: judged ?? tier, model: input.model, effort: input.effort, configTiers, source });
+  const tier = difficulty ? DIFFICULTY_TIER[difficulty] : input.tier ?? judged?.tier ?? "standard";
+  const scale = difficulty ? TURN_SCALE[difficulty] : TIER_SCALE[tier];
+  const source: WorkerRoute["source"] = hinted || difficulty ? "override" : judged?.tier ? "judge" : "default";
+  const resolved = resolveWorkerRoute({
+    tier, source, model: input.model, effort: input.effort, configTiers: config.tiers,
+    budget: { maxTurns: config.limits.max_turns * scale, reproByTurns: config.limits.repro_by_turns * scale },
+  });
+  if (judged?.failure) resolved.judge = judged.failure;
+  const allowed = pickModel(route, resolved.model);
+  if (resolved.model !== undefined && !allowed) {
+    throw new Error(`tiers.${tier}.model ${resolved.model} is not allowed here; allowed: ${routeModels(route).map((m) => m.id).join(", ")}; run /cheapag:allow to add it`);
+  }
+  const base = allowed ?? (difficulty ? tierModel(route, difficulty) : tierModel(route, tier === "hard" ? "hard" : undefined));
+  if (resolved.effort === undefined) return { route: resolved, model: base, judged };
+  const offered = (await efforts())(base);
+  if (offered && !offered.includes(resolved.effort)) {
+    throw new Error(`${modelName(base)} has no effort ${resolved.effort}; it has: ${offered.length ? offered.join(", ") : "none"}`);
+  }
+  return { route: resolved, model: { ...base, variant: resolved.effort }, judged };
 }
 
-function routedWorkerModel(route: Route, resolved: WorkerRoute, difficulty: Difficulty | undefined) {
-  const base = difficulty ? tierModel(route, difficulty) : resolved.tier === "hard" ? tierModel(route, "hard") : route.implement;
-  return { ...(pickModel(route, resolved.model) ?? base), variant: resolved.effort };
-}
+const addUsage = (a: Usage, b?: Usage): Usage => (b ? Object.fromEntries(Object.entries(a).map(([k, v]) => [k, v + b[k as keyof Usage]])) as Usage : a);
 
 /**
  * Runs one group as one job, start to landing (spec: Job lifecycle). `outcome` is the first block a caller sees (BLOCKED,
@@ -265,13 +332,17 @@ function runGroup(g: GroupRun) {
   const write = (name: string, value: unknown) => writeWhole(join(dir, name), redact(typeof value === "string" ? value : JSON.stringify(value, null, 2) + "\n"));
   const stepIds = g.group.label;
   // a step's own difficulty: wins over the call's; in a range the hardest step decides (ticket 26)
-  const difficulty = [...DIFFICULTIES].reverse().find((d) => steps.some((s) => s.fields.difficulty === d)) ?? input.difficulty;
+  const stepDifficulty = [...DIFFICULTIES].reverse().find((d) => steps.some((s) => s.fields.difficulty === d));
+  const difficulty = stepDifficulty ?? input.difficulty;
   let workerRoute: WorkerRoute | undefined;
+  let judgeUsage: Usage | undefined;
   let model = pickModel(route, input.model) ?? tierModel(route, difficulty);
   // against the implement model, so a tier model shows as model= in the headline
   const requested = modelName(route.implement);
   const startedAt = new Date();
-  const writeRequest = () => write("request.json", { ...input, steps: stepIds, batch: g.batch, model: modelName(model), difficulty, ...(workerRoute && { route: { ...workerRoute, model: modelName(model) } }), startedAt });
+  // the effort is what was sent: the route's own, else the model's configured variant
+  const routeRecord = () => ({ ...workerRoute!, model: modelName(model), ...(model.variant && { effort: model.variant as EffortLevel }) });
+  const writeRequest = () => write("request.json", { ...input, steps: stepIds, batch: g.batch, model: modelName(model), difficulty, ...(workerRoute && { route: routeRecord() }), startedAt });
   writeRequest();
   const elapsed = () => Math.round((Date.now() - startedAt.getTime()) / 1000);
 
@@ -335,9 +406,8 @@ function runGroup(g: GroupRun) {
 
   // caps count across the whole job; any stop aborts the session, and all but the turn cap also kill verify
   const { limits } = config;
-  // ticket 33: the turn cap scales with the step's difficulty, and the escalation attempt gets its own smaller one
-  const scale = TURN_SCALE[difficulty ?? "easy"];
-  let turnCap = limits.max_turns * scale;
+  // ticket 33: the turn cap scales with the job's route (set at start), and the escalation attempt gets its own smaller one
+  let turnCap = limits.max_turns;
   let turnBase = 0; // turns already spent when the current turn budget began (reset for the escalation attempt)
   const escCap = Math.min(limits.max_turns, ESC_TURNS);
   const halt = new AbortController(); // the worker session
@@ -371,7 +441,7 @@ function runGroup(g: GroupRun) {
   const dirty = () => git(worktree!.path, ["status", "--porcelain"]).split("\n").map((l) => l.slice(3).trim()).filter(Boolean);
   const reproDue = () => {
     if (edited || !isFix || !cmds.length || !worktree || !session) return;
-    const by = workerRoute?.reproByTurns ?? limits.repro_by_turns * scale;
+    const by = workerRoute?.reproByTurns ?? limits.repro_by_turns;
     if (session.totals().turns < by) return;
     edited = dirty().some((f) => !carried.has(f));
     if (!edited) stop({ cap: "turns", reason: `nothing edited by turn ${by}; the worker was still exploring` });
@@ -434,7 +504,7 @@ function runGroup(g: GroupRun) {
         fallbacks: models.used,
       },
       difficulty,
-      ...(workerRoute && { route: { ...workerRoute, model: modelName(model) } }),
+      ...(workerRoute && { route: routeRecord() }),
       billing,
       // tree: what the worktree's diff is measured against, so `land apply` can land it later
       baseline: { head: worktree?.head ?? null, stash: worktree?.stash ?? null, tree: worktree?.base ?? null },
@@ -454,7 +524,7 @@ function runGroup(g: GroupRun) {
       missing: status === "PARTIAL" && !report.missing.length ? [`unknown: stopped (${stopped?.reason ?? "cap"}); compare the diff with the step`] : report.missing,
       reason, conflict,
       verify: verified.map(({ cmd, ok, ms }) => ({ cmd, ok, ms })), selfFix, redo: redone, ...(repro && { repro }), question: asked?.length === 1 ? asked[0] : null, ...(pending && { permission: pending }), ...(asked && asked.length > 1 && { questions: asked }), autoRejected: rejections,
-      usage: { turns: session?.totals().turns ?? 0, calls: session?.totals().calls ?? 0, ...(session?.totals().usage ?? { costUsd: 0 }) },
+      usage: { turns: session?.totals().turns ?? 0, calls: session?.totals().calls ?? 0, ...addUsage(session?.totals().usage ?? { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 }, judgeUsage) },
       timing: { startedAt, endedAt: status === "RUNNING" || waiting ? null : new Date(), ms: Date.now() - startedAt.getTime(), ...(waiting && { blockedAt }) },
     };
     last = record;
@@ -555,9 +625,11 @@ function runGroup(g: GroupRun) {
       notStarted = await Promise.race([g.start, halted.then(() => undefined)]);
       if (notStarted) throw new Error(notStarted);
       if (stopped as Stop | undefined) throw new Error("stopped before it started"); // cancelled while queued; the stop's reason is recorded
-      workerRoute = await workerRouteFor(g, difficulty);
+      const planned = await planWorker(g, stepDifficulty);
+      workerRoute = planned.route;
+      judgeUsage = planned.judged?.usage;
       if (stopped as Stop | undefined) throw new Error("stopped before it started");
-      model = routedWorkerModel(route, workerRoute, difficulty);
+      model = planned.model;
       models = chain(model, route.fallbacks.filter((m) => modelName(m) !== modelName(model)));
       turnCap = workerRoute.maxTurns;
       writeRequest();

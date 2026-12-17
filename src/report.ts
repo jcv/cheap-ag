@@ -207,7 +207,7 @@ function layout(r: JobRecord, c: Cuts, compact = false) {
   const lead = !compacted && r.summary === NO_SUMMARY && has("found") && r.found;
   if (lead) lines.push(...wrap(`found: ${oneLine(r.found!)}`));
   if (!compacted && r.summary && !lead) {
-    const route = r.route && `[route: ${r.route.model}@${r.route.effort} (${r.route.tier}, ${r.route.source})] `;
+    const route = r.route && `[route: ${r.route.model}${r.route.effort ? `@${r.route.effort}` : ""} (${r.route.tier}, ${r.route.source})] `;
     lines.push(`summary: ${route ?? ""}${clip(oneLine(r.summary), c.summary)}`);
   }
   // D5: a BLOCKED block counts its files in the headline but lists them only once the job settles

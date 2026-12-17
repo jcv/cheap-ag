@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { EFFORT_LEVELS, PRESET_NAMES, TASK_TIERS, type ModelsConfig, type Preset, type TaskTier, type TierConfig } from "./routing.js";
 
+const TIER_KEYS = ["model", "effort", "reproByTurns", "maxTurns"];
+
 /** Optional settings: the repo's `cheapag.json` overrides the user's `~/.config/cheapag/config.json` (spec E4). */
 export type Config = {
   test_cmd?: string; integration_cmd?: string; link_dirs: string[]; allow_commands: string[]; limits: Limits; retention: Retention;
@@ -264,12 +266,18 @@ function read(file: string): Partial<Omit<Config, "limits" | "retention">> & { l
     }
   }
   if (tiers !== undefined && (typeof tiers !== "object" || tiers === null || Array.isArray(tiers))) throw new Error(`${file}: tiers must be an object`);
+  for (const key of Object.keys(tiers ?? {})) {
+    if (!(TASK_TIERS as readonly string[]).includes(key)) throw new Error(`${file}: tiers.${key} is not a tier; use ${TASK_TIERS.join(", ")}`);
+  }
   for (const tier of TASK_TIERS) {
     const entry = (tiers as Record<string, unknown> | undefined)?.[tier];
     if (entry === undefined) continue;
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new Error(`${file}: tiers.${tier} must be an object`);
     const values = entry as Record<string, unknown>;
-    if (values.model !== undefined && (typeof values.model !== "string" || !values.model.trim())) throw new Error(`${file}: tiers.${tier}.model must be a non-empty model name`);
+    for (const key of Object.keys(values)) {
+      if (!TIER_KEYS.includes(key)) throw new Error(`${file}: tiers.${tier}.${key} is not a setting; use ${TIER_KEYS.join(", ")}`);
+    }
+    if (values.model !== undefined && !name(values.model)) throw new Error(`${file}: tiers.${tier}.model must be a provider/model name, e.g. opencode-go/qwen3.7-plus`);
     if (values.effort !== undefined && !EFFORT_LEVELS.includes(values.effort as TierConfig["effort"] & string)) {
       throw new Error(`${file}: tiers.${tier}.effort must be one of ${EFFORT_LEVELS.join(", ")}`);
     }

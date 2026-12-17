@@ -32,6 +32,8 @@ export type Action =
   | { usage: Usage }
   /** Assistant text, e.g. a fenced `cheapag-result` block. */
   | { text: string }
+  /** A json_schema answer, as OpenCode 1.19 gives one: a StructuredOutput tool call, then `structured` on the assistant message. */
+  | { structured: unknown }
   /** Assistant reasoning (no text part), as the worker wrote before asking for bash. */
   | { reasoning: string }
   /** Asks via the question tool, then pauses until Cheap Agent replies or rejects. */
@@ -71,7 +73,7 @@ const DEFAULT_MODEL: Model = { providerID: "fake", modelID: "fake-default" };
 
 /** `GET /config/providers` as the real server answers it (only the fields Cheap Agent reads). */
 type FakeModel = { id: string; name: string; toolcall: boolean; input: number; output: number; context: number; variants?: string[] };
-type FakeProvider = { id: string; models: FakeModel[] };
+export type FakeProvider = { id: string; models: FakeModel[] };
 
 const DEFAULT_PROVIDERS: FakeProvider[] = [{
   id: "opencode-go",
@@ -117,6 +119,7 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
     aborts: [] as string[],
     forks: [] as { from: string; to: string }[],
     disposed: [] as string[],
+    deleted: [] as string[],
   };
 
   function emit(directory: string, type: string, properties: Record<string, unknown>) {
@@ -208,6 +211,9 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
       } else if ("usage" in action) {
         for (const key of ["cost", "input", "output", "reasoning"] as const) run.usage[key] += action.usage[key] ?? 0;
         emit(dir, "message.updated", { sessionID: session.id, info: assistantMessage(run) });
+      } else if ("structured" in action) {
+        part(toolPart(run, "StructuredOutput", action.structured as Record<string, unknown>));
+        emit(dir, "message.updated", { sessionID: session.id, info: { ...assistantMessage(run), structured: action.structured, finish: "stop" } });
       } else if ("text" in action) {
         part({ id: id("prt"), sessionID: session.id, messageID: run.assistantID, type: "text", text: action.text, time: { start: Date.now(), end: Date.now() } });
       } else if ("reasoning" in action) {
@@ -331,9 +337,15 @@ export async function startFakeOpencode(opts: { version?: string; providers?: Fa
       setStatus(session, { type: "busy" });
       const text = (body?.parts ?? []).map((p: { text?: string }) => p.text ?? "").join("\n");
       const k = keyed.findIndex((s) => text.includes(s.match));
-      const actions = k >= 0 ? keyed.splice(k, 1)[0].actions : session.agent === "cheapag-judge" ? [{ text: '{"tier":"standard"}' }] : (scripts.shift() ?? []);
+      const actions = k >= 0 ? keyed.splice(k, 1)[0].actions : session.agent === "cheapag-judge" ? [{ structured: { tier: "standard" } }] : (scripts.shift() ?? []);
       void execute(run, actions);
       return;
+    }
+
+    if ((m = route.match(/^DELETE \/session\/([^/]+)$/))) {
+      recorded.deleted.push(m[1]);
+      sessions.delete(m[1]);
+      return json(res, true);
     }
 
     if (route === "POST /instance/dispose") {

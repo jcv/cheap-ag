@@ -82,7 +82,7 @@ test("still failing after 2 self-fixes and the escalation: FAIL with error, trie
   const { repo, text, job, record, prompts } = await scenario([WRONG("first try"), WRONG("second try"), WRONG("third try"), WRONG("stronger try")]);
   expect(text).toBe([
     `FAIL ${job} step=1 files=1 +1/-1 tests=fail turns=8 cost=$0.004 fix=2 esc=1 model=opencode-go/deepseek-v4-pro`,
-    "summary: [route: opencode-go/deepseek-v4.1-flash@medium (standard, judge)] stronger try",
+    "summary: [route: opencode-go/deepseek-v4.1-flash (standard, judge)] stronger try",
     "changed:",
     "  M src/hello.ts +1 -1",
     "review: src/hello.ts:1-1",
